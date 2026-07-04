@@ -903,10 +903,20 @@ function pivotToReq(rid) {
   scrollToSelected();
 }
 
+// Перерисовка тела вкладки заменяет innerHTML целиком. Браузер не гарантирует
+// сброс scrollTop при этом (если новый контент не короче старого, позиция
+// остаётся как есть) — из-за этого перерисовка по побочной причине (поиск/
+// фильтр, тоггл закладки ★/B) могла держать старый скролл, а смена записи —
+// внезапно съезжать на случайную позицию вместо начала. Явно решаем: та же
+// запись+вкладка → сохраняем позицию, иначе → к началу.
+let _lastInspRec = null;
+let _lastInspTab = null;
 function renderTab() {
   const body = $("inspBody");
   const rec = state.selectedRec;
-  if (!rec) { body.innerHTML = ""; return; }
+  if (!rec) { _lastInspRec = null; body.innerHTML = ""; return; }
+  const sameContent = rec === _lastInspRec && state.activeTab === _lastInspTab;
+  const prevScroll = body.scrollTop;
   if (state.activeTab === "struct") {
     body.innerHTML = sqlBlockHtml(rec) + tracebackBlockHtml(rec) + jsonHtml(rec) + histoHtml();
   } else if (state.activeTab === "marks") {
@@ -916,6 +926,9 @@ function renderTab() {
     body.innerHTML = contextHtml();
     bindCtxRows();
   }
+  _lastInspRec = rec;
+  _lastInspTab = state.activeTab;
+  body.scrollTop = sameContent ? prevScroll : 0;
 }
 
 // Вкладка «Закладки» — плоский список вручную отмеченных записей по всей сессии
