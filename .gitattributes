@@ -1,0 +1,11 @@
+# Шелл-скрипты и macOS-лаунчеры ОБЯЗАНЫ оставаться с LF-переводами строк.
+# На Windows core.autocrlf=true иначе переписывает их в CRLF в рабочей копии, и
+# при сборке дистрибутива CRLF попадает в zip → на macOS/Linux ломается shebang
+# (`bash: ./run.sh: /usr/bin/env: bad interpreter` / ошибки на `\r`). eol=lf
+# фиксирует LF независимо от настроек пользователя.
+*.sh        text eol=lf
+*.command   text eol=lf
+
+# Явно на всякий случай (даже если у файла нет расширения где-то в дистрибутиве).
+run.sh          text eol=lf
+build_dist.sh   text eol=lf

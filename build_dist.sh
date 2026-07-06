@@ -57,6 +57,11 @@ fi
 # из исходников — раньше heredoc дублировал старую версию и расходился с
 # исправлениями в run.sh (dev-раскладка == дистрибутив, см. заголовок скрипта).
 cp "$HERE/run.sh" "$DIST/run.sh"
+# Страховка от CRLF: на Windows core.autocrlf мог оставить в рабочей копии \r,
+# и тогда на macOS/Linux ломается shebang. .gitattributes уже держит run.sh в LF,
+# но strip здесь — дешёвая гарантия, что в дистрибутив уедет чистый LF (на LF-файле
+# это no-op). tr переносим во временный файл, т.к. sed -i непортируем между GNU/BSD.
+tr -d '\r' < "$DIST/run.sh" > "$DIST/run.sh.tmp" && mv "$DIST/run.sh.tmp" "$DIST/run.sh"
 chmod +x "$DIST/run.sh"
 
 # .command — двойной клик в Finder: поднимает сервер и открывает браузер.
