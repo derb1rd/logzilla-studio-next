@@ -43,6 +43,7 @@
       <span class="kbd" aria-hidden="true">⌘K</span>
     </div>
 
+    <button id="k8sBtn" class="topbar-k8s-btn" title="Забрать логи из Kubernetes (Ctrl+Shift+K — повторить последний)">⎈ K8s</button>
     <div class="status" id="health" role="status" aria-live="polite">● подключение…</div>
   </header>
 
@@ -122,6 +123,7 @@
         <span class="t-err"><b id="t-err">—</b> ERROR</span>
         <span class="t-warn"><b id="t-warn">—</b> WARN</span>
         <span id="t-duration" class="t-dur"></span>
+        <span id="t-k8s-badge" class="t-k8s-badge" hidden></span>
       </div>
     </section>
 
@@ -155,6 +157,14 @@
       </div>
     </aside>
   </main>
+
+  <!-- K8s Fetch — drawer поверх контента (не часть grid-layout, открывается по клику на ⎈ K8s) -->
+  <div class="k8s-backdrop" id="k8sBackdrop"></div>
+  <aside class="k8s-drawer" id="k8sDrawer" role="region" aria-label="K8s Fetch">
+    <button class="insp-close k8s-drawer-close" id="k8sClose" title="Закрыть (Esc)">✕</button>
+    <div class="k8s-drawer-head"><span class="k8s-drawer-title">⎈ K8s Fetch</span></div>
+    <div class="k8s-drawer-body" id="k8sBody"></div>
+  </aside>
 
   <div id="progressBar" class="progress-bar" hidden role="progressbar"
        aria-label="Прогресс операции" aria-valuemin="0" aria-valuemax="100">

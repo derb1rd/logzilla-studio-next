@@ -225,10 +225,16 @@ function renderTree() {
     li.className = "file-row" + (f.id === state.session.activeId ? " active" : "");
     li.dataset.id = f.id;
     const errs = f.metrics ? f.metrics.errors : 0;
+    const statCls = f.isK8s ? "s-k8s" : `s-${f.status}`;
+    const statIcon = f.isK8s ? "⎈" : (dot[f.status] || "");
+    const statTitle = f.error ? escapeHtml(f.error) : (f.isK8s ? "k8s-снимок" : f.status);
+    const metaExtra = f.isK8s
+      ? ` · ${escapeHtml(f.k8sMeta.hhmm || "")} · <span class="f-k8s-chip">${escapeHtml(k8sPeriodLabel(f.k8sMeta.sinceSeconds))}</span>`
+      : (f.format ? " · " + escapeHtml(f.format) : "");
     li.innerHTML =
-      `<span class="f-stat s-${f.status}" title="${f.error ? escapeHtml(f.error) : f.status}">${dot[f.status] || ""}</span>` +
+      `<span class="f-stat ${statCls}" title="${statTitle}">${statIcon}</span>` +
       `<span class="f-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>` +
-      `<span class="f-meta">${formatBytes(f.size)}${f.format ? " · " + escapeHtml(f.format) : ""}</span>` +
+      `<span class="f-meta">${formatBytes(f.size)}${metaExtra}</span>` +
       (errs ? `<span class="f-err" title="ошибок">${ru(errs)}✕</span>` : `<span class="f-err"></span>`) +
       `<button class="f-del" title="Убрать из сессии">✕</button>`;
     li.addEventListener("click", (e) => {
@@ -338,6 +344,7 @@ function renderActive() {
   const entry = activeEntry();
   $("bc-source").textContent = entry ? entry.name : "нет источника";
   updateFilterBreadcrumb();
+  updateK8sBadge(entry);
 
   if (!entry || entry.status !== "parsed") {
     state.records = [];
@@ -1496,6 +1503,567 @@ function exportTs() {
     + String(d.getSeconds()).padStart(2, "0");
 }
 
+// --- K8s Fetch ---------------------------------------------------------------
+// Опциональный источник данных: собирает логи подов Kubernetes напрямую через
+// API-сервер (см. app/k8s/) и прогоняет их через тот же /api/parse-пайплайн —
+// результат попадает в сессию как обычный "файл" (see addK8sEntry), поэтому
+// весь существующий стрим/инспектор/экспорт работает без специальных случаев.
+const K8S_PREFS_KEY = "logzilla3000.k8s.v1";
+const K8S_PERIODS = [180, 300, 900];
+
+const k8sState = {
+  stands: [],
+  activeSlug: null,
+  pods: [],
+  podsNamespace: null,
+  podsLoading: false,
+  podsError: null,
+  selectedPods: new Set(),
+  containerFor: {},        // pod name -> выбранный контейнер (многоконтейнерные поды)
+  period: 300,
+  label: "",
+  snapshots: [],
+  snapshotsLoading: false,
+  lastFetchBySlug: {},     // slug -> { pods:[], container, period, label }
+  fetchError: null,
+  deleteConfirmSlug: null, // двухфазное подтверждение удаления стенда
+  addFormOpen: false,
+  pendingKc: null,         // { text, filename } — выбранный, но ещё не залитый kubeconfig
+  pendingName: "",         // имя для отображения в форме добавления
+  standsOpen: false,
+};
+
+function k8sPeriodLabel(seconds) {
+  const m = Math.round(seconds / 60);
+  return `${m}м`;
+}
+
+function k8sSavePrefs() {
+  try {
+    localStorage.setItem(K8S_PREFS_KEY, JSON.stringify({
+      activeSlug: k8sState.activeSlug,
+      lastFetchBySlug: k8sState.lastFetchBySlug,
+    }));
+  } catch (_) {}
+}
+
+function k8sRestorePrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(K8S_PREFS_KEY) || "null");
+    if (saved) {
+      k8sState.activeSlug = saved.activeSlug || null;
+      k8sState.lastFetchBySlug = saved.lastFetchBySlug || {};
+    }
+  } catch (_) {}
+}
+
+function k8sOpenDrawer() {
+  document.body.classList.add("k8s-open");
+  obs.action("k8s_drawer_open", {});
+  if (k8sState.stands.length === 0) k8sFetchStands();
+  k8sRenderDrawer();
+}
+
+function k8sCloseDrawer() {
+  document.body.classList.remove("k8s-open");
+}
+
+function k8sToggleDrawer() {
+  if (document.body.classList.contains("k8s-open")) k8sCloseDrawer();
+  else k8sOpenDrawer();
+}
+
+async function k8sApi(path, opts) {
+  const r = await obs.fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+    err.code = j.error && j.error.code;
+    throw err;
+  }
+  return j;
+}
+
+async function k8sFetchStands() {
+  try {
+    const j = await k8sApi("/api/k8s/kubeconfigs");
+    k8sState.stands = j.kubeconfigs || [];
+    if (!k8sState.activeSlug || !k8sState.stands.some((s) => s.slug === k8sState.activeSlug)) {
+      k8sState.activeSlug = k8sState.stands[0] ? k8sState.stands[0].slug : null;
+    }
+    $("k8sBtn").classList.toggle("has-stand", k8sState.stands.length > 0);
+    if (k8sState.activeSlug) {
+      k8sLoadPods();
+      k8sLoadSnapshots();
+    }
+  } catch (e) {
+    k8sState.stands = [];
+  }
+  k8sRenderDrawer();
+}
+
+async function k8sLoadPods() {
+  const slug = k8sState.activeSlug;
+  if (!slug) { k8sState.pods = []; k8sRenderDrawer(); return; }
+  k8sState.podsLoading = true;
+  k8sState.podsError = null;
+  k8sRenderDrawer();
+  try {
+    const j = await k8sApi(`/api/k8s/kubeconfigs/${encodeURIComponent(slug)}/pods`);
+    k8sState.pods = j.pods || [];
+    k8sState.podsNamespace = j.namespace;
+  } catch (e) {
+    k8sState.pods = [];
+    k8sState.podsError = e.message;
+  } finally {
+    k8sState.podsLoading = false;
+    k8sRenderDrawer();
+  }
+}
+
+async function k8sLoadSnapshots() {
+  const slug = k8sState.activeSlug;
+  if (!slug) { k8sState.snapshots = []; k8sRenderDrawer(); return; }
+  k8sState.snapshotsLoading = true;
+  try {
+    const j = await k8sApi(`/api/k8s/snapshots?slug=${encodeURIComponent(slug)}`);
+    k8sState.snapshots = j.snapshots || [];
+  } catch (e) {
+    k8sState.snapshots = [];
+  } finally {
+    k8sState.snapshotsLoading = false;
+    k8sRenderDrawer();
+  }
+}
+
+function k8sSelectStand(slug) {
+  if (k8sState.activeSlug === slug) return;
+  k8sState.activeSlug = slug;
+  k8sState.selectedPods = new Set();
+  k8sState.containerFor = {};
+  k8sState.pods = [];
+  k8sState.snapshots = [];
+  const last = k8sState.lastFetchBySlug[slug];
+  if (last) k8sState.period = last.period;
+  k8sSavePrefs();
+  k8sLoadPods();
+  k8sLoadSnapshots();
+  k8sRenderDrawer();
+}
+
+async function k8sUploadKubeconfig(content, displayName) {
+  try {
+    const info = await k8sApi("/api/k8s/kubeconfigs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, display_name: displayName || null }),
+    });
+    obs.action("k8s_stand_added", { slug: info.slug });
+    k8sState.addFormOpen = false;
+    k8sState.pendingKc = null;
+    k8sState.pendingName = "";
+    k8sState.activeSlug = info.slug;
+    setFooter(`K8s: стенд «${info.display_name}» добавлен`);
+    await k8sFetchStands();
+  } catch (e) {
+    k8sState.fetchError = e.message;
+    k8sRenderDrawer();
+  }
+}
+
+async function k8sDeleteStand(slug) {
+  await k8sApi(`/api/k8s/kubeconfigs/${encodeURIComponent(slug)}`, { method: "DELETE" }).catch(() => {});
+  delete k8sState.lastFetchBySlug[slug];
+  k8sState.deleteConfirmSlug = null;
+  obs.action("k8s_stand_deleted", { slug });
+  k8sSavePrefs();
+  await k8sFetchStands();
+}
+
+async function k8sDeleteSnapshot(id) {
+  await k8sApi(`/api/k8s/snapshots/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => {});
+  await k8sLoadSnapshots();
+}
+
+async function k8sOpenSnapshot(meta) {
+  // Снэпшот уже открыт в сессии → просто активируем его, а не плодим копию.
+  // Клик по снимку в истории — это «показать», а не «загрузить ещё раз»: без
+  // этой проверки переключение между снимками засыпало бы дерево дублями.
+  const existing = state.session.files.find(
+    (f) => f.isK8s && f.k8sMeta && f.k8sMeta.snapshotId === meta.snapshot_id,
+  );
+  if (existing) {
+    setActive(existing.id);
+    k8sCloseDrawer();
+    return;
+  }
+  try {
+    const result = await k8sApi(`/api/k8s/snapshots/${encodeURIComponent(meta.snapshot_id)}`);
+    const stand = k8sState.stands.find((s) => s.slug === meta.slug);
+    addK8sEntry(result, {
+      slug: meta.slug, standName: stand ? stand.display_name : meta.slug,
+      namespace: meta.namespace, pods: meta.pods, sinceSeconds: meta.since_seconds,
+      label: meta.label, snapshotId: meta.snapshot_id, fetchedAt: meta.created_at,
+    });
+    k8sCloseDrawer();
+  } catch (e) {
+    setFooter("K8s: не удалось открыть снэпшот — " + e.message);
+  }
+}
+
+// Создаёт запись сессии из результата k8s fetch — та же модель, что и обычный
+// файл (records/metrics/format/status), поэтому стрим/инспектор/экспорт не
+// нуждаются в специальном случае. isK8s/k8sMeta — только для маркеров в UI.
+function addK8sEntry(result, meta) {
+  const podsLabel = meta.pods.length > 1 ? `${meta.pods[0]}+${meta.pods.length - 1}` : meta.pods[0];
+  // Метка и время забора выносятся в имя/мету строки дерева: без них повторные
+  // заборы одного пода (основной сценарий «до/после») выглядят как несколько
+  // идентичных строк, и понять, где какой снимок, невозможно.
+  const when = meta.fetchedAt ? new Date(meta.fetchedAt) : new Date();
+  const hhmm = when.toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
+  const labelPart = meta.label ? ` · ${meta.label}` : "";
+  const name = `${meta.standName}/${meta.namespace} · ${podsLabel}${labelPart}`;
+  const entry = {
+    id: newId(), name, size: (result.raw_text || "").length,
+    text: result.raw_text || null, file: null,
+    request: result.raw_text
+      ? { version: "1", source: { kind: "inline", text: result.raw_text }, options: collectOptions(), preview: { limit: PREVIEW_LIMIT, offset: 0 } }
+      : null,
+    result, records: result.records || [], metrics: result.metrics, format: result.format_detected,
+    status: "parsed", error: null,
+    isK8s: true, k8sMeta: { ...meta, hhmm },
+  };
+  state.session.files.push(entry);
+  state.session.activeId = entry.id;
+  renderTree();
+  renderActive();
+  return entry;
+}
+
+function updateK8sBadge(entry) {
+  const badge = $("t-k8s-badge");
+  if (!badge) return;
+  if (!entry || !entry.isK8s) { badge.hidden = true; return; }
+  const m = entry.k8sMeta;
+  badge.hidden = false;
+  badge.textContent = `⎈ ${m.standName} · ${m.namespace} · ${k8sPeriodLabel(m.sinceSeconds)}`;
+  badge.title = "Открыть панель K8s Fetch";
+  badge.onclick = k8sOpenDrawer;
+}
+
+async function k8sDoFetch() {
+  const slug = k8sState.activeSlug;
+  const pods = [...k8sState.selectedPods];
+  if (!slug || pods.length === 0) return;
+  k8sState.fetchError = null;
+  const btn = $("k8sFetchBtn");
+  if (btn) { btn.disabled = true; btn.classList.add("loading"); }
+  showProgress(null);
+  setFooter(`K8s: забираю логи (${pods.join(", ")}, ${k8sPeriodLabel(k8sState.period)})…`);
+  obs.action("k8s_fetch_clicked", { slug, pods: pods.length, period: k8sState.period });
+  try {
+    const body = {
+      slug, pods, since_seconds: k8sState.period,
+      snapshot_label: k8sState.label || "",
+      parse_options: collectOptions(),
+    };
+    // контейнер задаётся только когда у ВСЕХ выбранных подов один и тот же явный выбор
+    const containers = pods.map((p) => k8sState.containerFor[p]).filter(Boolean);
+    if (containers.length === 1 && pods.length === 1) body.container = containers[0];
+    const result = await k8sApi("/api/k8s/fetch-and-parse", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const stand = k8sState.stands.find((s) => s.slug === slug);
+    const entry = addK8sEntry(result, {
+      slug, standName: stand ? stand.display_name : slug,
+      namespace: k8sState.podsNamespace || (stand ? stand.default_namespace : ""),
+      pods, sinceSeconds: k8sState.period, label: k8sState.label, snapshotId: result.snapshot_id,
+    });
+    k8sState.lastFetchBySlug[slug] = { pods, container: body.container || null, period: k8sState.period, label: k8sState.label };
+    k8sSavePrefs();
+    const m = result.metrics;
+    let msg = `K8s: получено ${ru(m.filtered)} строк, ${ru(m.errors)} ERROR, ${ru(m.warnings)} WARN`;
+    if (result.k8s_partial_errors && result.k8s_partial_errors.length) {
+      msg += ` — часть подов недоступна: ${result.k8s_partial_errors.join("; ")}`;
+    }
+    setFooter(msg);
+    obs.action("k8s_fetch_done", { records: m.filtered, errors: m.errors });
+    k8sLoadSnapshots();
+    k8sState.label = "";
+  } catch (e) {
+    k8sState.fetchError = e.message;
+    setFooter("K8s: ошибка — " + e.message);
+    obs.action("k8s_fetch_failed", { message: e.message, code: e.code });
+  } finally {
+    if (btn) { btn.disabled = false; btn.classList.remove("loading"); }
+    hideProgress();
+    k8sRenderDrawer();
+  }
+}
+
+function k8sRepeatLast() {
+  const slug = k8sState.activeSlug;
+  const last = slug && k8sState.lastFetchBySlug[slug];
+  if (!last) { if (k8sState.stands.length) k8sOpenDrawer(); return; }
+  k8sState.selectedPods = new Set(last.pods);
+  k8sState.period = last.period;
+  // Метку НЕ переносим: иначе все быстрые повторы получают одну и ту же метку и
+  // снова становятся неотличимы. Новый снимок различается по времени забора.
+  k8sState.label = "";
+  k8sDoFetch();
+}
+
+// --- рендер drawer ------------------------------------------------------------
+function k8sPodRow(pod) {
+  const checked = k8sState.selectedPods.has(pod.name);
+  const restarts = pod.restarts > 0 ? `<span class="k8s-pod-restarts">⟳${pod.restarts}</span>` : "<span></span>";
+  const containers = pod.containers.length > 1
+    ? `<div class="k8s-hint" style="padding:2px 0 2px 22px">${pod.containers.map((c) =>
+        `<span class="k8s-period-tile${k8sState.containerFor[pod.name] === c || (!k8sState.containerFor[pod.name] && c === pod.containers[0]) ? " active" : ""}" data-container-pod="${escapeHtml(pod.name)}" data-container="${escapeHtml(c)}" style="display:inline-block;margin-right:4px;padding:2px 6px">${escapeHtml(c)}</span>`
+      ).join("")}</div>`
+    : "";
+  return `<li class="k8s-pod-row" data-pod="${escapeHtml(pod.name)}">` +
+    `<input type="checkbox" class="k8s-pod-cb" ${checked ? "checked" : ""}>` +
+    `<span class="k8s-pod-name" title="${escapeHtml(pod.name)}">${escapeHtml(pod.name)}</span>` +
+    `<span class="k8s-pod-phase p-${escapeHtml(pod.phase)}">${escapeHtml(pod.phase)}</span>` +
+    restarts +
+    `</li>` + containers;
+}
+
+function k8sSnapRow(snap) {
+  const pods = snap.pods.length > 1 ? `${snap.pods[0]}+${snap.pods.length - 1}` : snap.pods[0];
+  const when = (snap.created_at || "").replace("T", " ").replace(/\.\d+Z?$/, "").slice(5, 16);
+  return `<div class="k8s-snap-row" data-snap="${escapeHtml(snap.snapshot_id)}">` +
+    `<span class="k8s-snap-time">${escapeHtml(when)} · ${escapeHtml(snap.namespace)} · ${escapeHtml(pods)} · ${k8sPeriodLabel(snap.since_seconds)}</span>` +
+    `<span class="k8s-snap-counts">${ru(snap.record_count)}${snap.errors ? ` · <b>${ru(snap.errors)}✕</b>` : ""}</span>` +
+    `<span class="k8s-snap-label">${snap.label ? escapeHtml(snap.label) : "— без метки —"}</span>` +
+    `<button class="k8s-snap-del" data-del-snap="${escapeHtml(snap.snapshot_id)}" title="Удалить снэпшот">✕</button>` +
+    `</div>`;
+}
+
+function k8sRenderDrawer() {
+  const body = $("k8sBody");
+  if (!body) return;
+
+  if (k8sState.stands.length === 0 && !k8sState.addFormOpen) {
+    body.innerHTML =
+      `<div class="k8s-empty">${MASCOT_SVG}` +
+      `<span class="empty-title">Заберите логи из Kubernetes</span>` +
+      `<span class="empty-hint">Без ручного kubectl и грепа. Добавьте kubeconfig своего тестового ` +
+      `стенда — он останется здесь между запусками logzilla3000.</span>` +
+      `<button class="primary" id="k8sAddFirstBtn" style="width:auto;padding:8px 16px">+ Добавить стенд</button>` +
+      `</div>`;
+    $("k8sAddFirstBtn").addEventListener("click", () => { k8sState.addFormOpen = true; k8sRenderDrawer(); });
+    return;
+  }
+
+  let html = "";
+
+  if (k8sState.addFormOpen) {
+    // Файл СНАЧАЛА стейджится в k8sState.pendingKc (не заливается сразу), заливка —
+    // по явной кнопке «Добавить стенд». Иначе выбор файла отправлял форму мгновенно,
+    // читая имя ещё до того, как пользователь до него дошёл (поле имени — ниже).
+    const staged = k8sState.pendingKc;
+    const dzText = staged
+      ? `✓ Файл выбран: ${escapeHtml(staged.filename)}<br><span class="k8s-hint" style="padding:0">нажмите, чтобы выбрать другой</span>`
+      : `Перетащите kubeconfig сюда<br>или нажмите для выбора`;
+    html += `<div class="k8s-group-label">Добавление стенда</div>` +
+      `<div class="dropzone" id="k8sDropzone" style="margin-bottom:10px">` +
+      `<p>${dzText}</p>` +
+      `<input type="file" id="k8sFile" hidden>` +
+      `</div>` +
+      `<div class="k8s-hint" style="padding:2px 2px 8px">Поддерживается kubeconfig с bearer-токеном (как в Lens).</div>` +
+      `<div class="k8s-field"><label for="k8sDisplayName">Имя для отображения (необязательно)</label>` +
+      `<input type="text" id="k8sDisplayName" placeholder="например: stage-3" value="${escapeHtml(k8sState.pendingName || "")}"></div>` +
+      (k8sState.fetchError ? `<div class="k8s-error">${escapeHtml(k8sState.fetchError)}</div>` : "") +
+      `<div style="display:flex;gap:6px">` +
+      `<button id="k8sAddCancel">Отмена</button>` +
+      `<button class="primary" id="k8sAddConfirm" ${staged ? "" : "disabled"}>Добавить стенд</button>` +
+      `</div>`;
+    body.innerHTML = html;
+    $("k8sDropzone").addEventListener("click", () => $("k8sFile").click());
+    $("k8sFile").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const text = await file.text();
+      // Оптимистично подставим имя из current-context, если пользователь не задал своё.
+      const m = text.match(/^current-context:\s*(.+)\s*$/m);
+      k8sState.pendingKc = { text, filename: file.name };
+      if (!k8sState.pendingName && m) k8sState.pendingName = m[1].trim();
+      k8sRenderDrawer();
+    });
+    $("k8sDisplayName")?.addEventListener("input", (e) => { k8sState.pendingName = e.target.value; });
+    $("k8sAddConfirm")?.addEventListener("click", () => {
+      if (!k8sState.pendingKc) return;
+      const name = ($("k8sDisplayName").value || "").trim();
+      k8sUploadKubeconfig(k8sState.pendingKc.text, name || k8sState.pendingKc.filename.replace(/\.ya?ml$/i, ""));
+    });
+    $("k8sAddCancel").addEventListener("click", () => {
+      k8sState.addFormOpen = false; k8sState.fetchError = null;
+      k8sState.pendingKc = null; k8sState.pendingName = "";
+      k8sRenderDrawer();
+    });
+    return;
+  }
+
+  const activeStand = k8sState.stands.find((s) => s.slug === k8sState.activeSlug);
+  const last = k8sState.activeSlug && k8sState.lastFetchBySlug[k8sState.activeSlug];
+
+  // --- повторить последний -------------------------------------------------
+  if (last && activeStand) {
+    const podsLabel = last.pods.length > 1 ? `${last.pods[0]} (+${last.pods.length - 1})` : last.pods[0];
+    html += `<div class="k8s-repeat">` +
+      `<div class="k8s-repeat-info">⎈ <b>${escapeHtml(activeStand.display_name)}</b> · ${escapeHtml(k8sState.podsNamespace || activeStand.default_namespace)} · ${escapeHtml(podsLabel)}` +
+      (last.label ? `<br>метка: «${escapeHtml(last.label)}»` : "") + `</div>` +
+      `<div class="k8s-period" id="k8sRepeatPeriod">` +
+      K8S_PERIODS.map((p) => `<span class="k8s-period-tile${last.period === p ? " active" : ""}" data-period="${p}">${k8sPeriodLabel(p)}</span>`).join("") +
+      `</div>` +
+      `<div class="k8s-repeat-row" style="margin-top:8px">` +
+      `<button class="primary" id="k8sRepeatBtn">↻ Повторить</button></div>` +
+      `<div class="k8s-hotkey-hint"><span class="kbd">Ctrl+Shift+K</span></div>` +
+      `</div>`;
+  }
+
+  // --- список стендов + выбор ------------------------------------------------
+  html += `<div class="k8s-group-label">Стенд<button id="k8sAddBtn">+ добавить</button></div>`;
+  if (k8sState.stands.length) {
+    html += k8sState.stands.map((s) => {
+      const active = s.slug === k8sState.activeSlug;
+      const used = s.last_used_at ? "использован " + escapeHtml((s.last_used_at || "").replace("T", " ").slice(5, 16)) : "ещё не использован";
+      const confirming = k8sState.deleteConfirmSlug === s.slug;
+      return `<div class="k8s-stand-row${active ? " active" : ""}" data-stand="${escapeHtml(s.slug)}">` +
+        `<span class="k8s-stand-name">⎈ ${escapeHtml(s.display_name)}</span>` +
+        `<button class="k8s-stand-del${confirming ? " confirm" : ""}" data-del-stand="${escapeHtml(s.slug)}">${confirming ? "точно удалить?" : "✕"}</button>` +
+        `<span class="k8s-stand-meta">${used}</span>` +
+        `</div>`;
+    }).join("");
+  }
+
+  if (k8sState.activeSlug) {
+    // --- новый fetch ---------------------------------------------------------
+    html += `<div class="k8s-group-label">Новый fetch</div>`;
+    if (k8sState.podsLoading) {
+      html += `<div class="k8s-hint">Загружаю список подов…</div>`;
+    } else if (k8sState.podsError) {
+      html += `<div class="k8s-error">${escapeHtml(k8sState.podsError)}<div><button id="k8sRetryPods">Повторить</button></div></div>`;
+    } else if (k8sState.pods.length === 0) {
+      html += `<div class="k8s-hint">⎈ В этом namespace нет подов. <button id="k8sRetryPods">⟳ обновить</button></div>`;
+    } else {
+      html += `<ul class="k8s-pod-list">${k8sState.pods.map(k8sPodRow).join("")}</ul>`;
+    }
+
+    html += `<div class="k8s-field"><label>Период</label><div class="k8s-period" id="k8sNewPeriod">` +
+      K8S_PERIODS.map((p) => `<span class="k8s-period-tile${k8sState.period === p ? " active" : ""}" data-period="${p}">${k8sPeriodLabel(p)}</span>`).join("") +
+      `</div></div>`;
+    html += `<div class="k8s-field"><label for="k8sLabel">Метка (необязательно)</label>` +
+      `<input type="text" id="k8sLabel" value="${escapeHtml(k8sState.label)}" placeholder="например: до фикса"></div>`;
+    if (k8sState.fetchError) html += `<div class="k8s-error">${escapeHtml(k8sState.fetchError)}</div>`;
+    html += `<button class="primary" id="k8sFetchBtn" ${k8sState.selectedPods.size === 0 ? "disabled" : ""}>▶ Забрать и распарсить</button>`;
+
+    // --- история снэпшотов ----------------------------------------------------
+    html += `<div class="k8s-group-label">История снимков</div>`;
+    if (k8sState.snapshotsLoading) {
+      html += `<div class="k8s-hint">Загружаю…</div>`;
+    } else if (k8sState.snapshots.length === 0) {
+      html += `<div class="k8s-hint">Снимков пока нет — сделайте первый fetch выше.</div>`;
+    } else {
+      html += k8sState.snapshots.map(k8sSnapRow).join("");
+    }
+  }
+
+  body.innerHTML = html;
+  k8sBindDrawerEvents();
+}
+
+function k8sBindDrawerEvents() {
+  const body = $("k8sBody");
+
+  const addBtn = $("k8sAddBtn");
+  if (addBtn) addBtn.addEventListener("click", () => { k8sState.addFormOpen = true; k8sState.fetchError = null; k8sRenderDrawer(); });
+
+  const repeatBtn = $("k8sRepeatBtn");
+  if (repeatBtn) repeatBtn.addEventListener("click", () => {
+    const last = k8sState.lastFetchBySlug[k8sState.activeSlug];
+    if (last) { k8sState.selectedPods = new Set(last.pods); k8sState.period = last.period; k8sState.label = ""; }
+    k8sDoFetch();
+  });
+  const repeatPeriod = $("k8sRepeatPeriod");
+  if (repeatPeriod) repeatPeriod.querySelectorAll("[data-period]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const last = k8sState.lastFetchBySlug[k8sState.activeSlug];
+      if (last) last.period = Number(el.dataset.period);
+      k8sState.period = Number(el.dataset.period);
+      k8sSavePrefs();
+      k8sRenderDrawer();
+    }));
+
+  body.querySelectorAll("[data-del-stand]").forEach((btn) =>
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const slug = btn.dataset.delStand;
+      if (k8sState.deleteConfirmSlug === slug) { k8sDeleteStand(slug); return; }
+      k8sState.deleteConfirmSlug = slug;
+      k8sRenderDrawer();
+      setTimeout(() => {
+        if (k8sState.deleteConfirmSlug === slug) { k8sState.deleteConfirmSlug = null; k8sRenderDrawer(); }
+      }, 3000);
+    }));
+
+  body.querySelectorAll(".k8s-stand-row").forEach((row) =>
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("[data-del-stand]")) return;
+      k8sSelectStand(row.dataset.stand);
+    }));
+
+  const retryPods = $("k8sRetryPods");
+  if (retryPods) retryPods.addEventListener("click", k8sLoadPods);
+
+  body.querySelectorAll(".k8s-pod-row").forEach((row) => {
+    const pod = row.dataset.pod;
+    const cb = row.querySelector(".k8s-pod-cb");
+    const toggle = () => {
+      if (k8sState.selectedPods.has(pod)) k8sState.selectedPods.delete(pod);
+      else k8sState.selectedPods.add(pod);
+      k8sRenderDrawer();
+    };
+    cb.addEventListener("click", (e) => e.stopPropagation());
+    cb.addEventListener("change", toggle);
+    row.addEventListener("click", (e) => { if (e.target !== cb) toggle(); });
+  });
+  body.querySelectorAll("[data-container-pod]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      k8sState.containerFor[el.dataset.containerPod] = el.dataset.container;
+      k8sRenderDrawer();
+    }));
+
+  const newPeriod = $("k8sNewPeriod");
+  if (newPeriod) newPeriod.querySelectorAll("[data-period]").forEach((el) =>
+    el.addEventListener("click", () => { k8sState.period = Number(el.dataset.period); k8sRenderDrawer(); }));
+
+  const labelInput = $("k8sLabel");
+  if (labelInput) labelInput.addEventListener("input", (e) => { k8sState.label = e.target.value; });
+
+  const fetchBtn = $("k8sFetchBtn");
+  if (fetchBtn) fetchBtn.addEventListener("click", k8sDoFetch);
+
+  body.querySelectorAll(".k8s-snap-row").forEach((row) =>
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("[data-del-snap]")) return;
+      const meta = k8sState.snapshots.find((s) => s.snapshot_id === row.dataset.snap);
+      if (meta) k8sOpenSnapshot(meta);
+    }));
+  body.querySelectorAll("[data-del-snap]").forEach((btn) =>
+    btn.addEventListener("click", (e) => { e.stopPropagation(); k8sDeleteSnapshot(btn.dataset.delSnap); }));
+}
+
+function k8sInit() {
+  k8sRestorePrefs();
+  $("k8sBtn").addEventListener("click", k8sToggleDrawer);
+  $("k8sClose").addEventListener("click", k8sCloseDrawer);
+  $("k8sBackdrop").addEventListener("click", k8sCloseDrawer);
+  k8sFetchStands();
+}
+
 // --- prefs (localStorage) ---------------------------------------------------
 const PREFS_KEY = "logzilla3000.prefs.v1";
 const PREF_CHECKS = ["compact_json", "remove_duplicates", "remove_ansi", "expand_message", "strip_k8s", "bind_sql_args", "ndjson", "flatten", "export_filtered"];
@@ -1572,10 +2140,12 @@ function wireUp() {
   $("search").addEventListener("search", () => applySearch());
   // хоткеи: ⌘K — поиск; ↑/↓ — навигация по потоку; Esc — снять выбор/выйти из поиска.
   document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "k") { e.preventDefault(); k8sRepeatLast(); return; }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("search").focus(); return; }
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (e.key === "Escape") {
+      if (document.body.classList.contains("k8s-open")) { k8sCloseDrawer(); return; }
       if (tag === "INPUT") {
         if (e.target.id === "search") { e.preventDefault(); e.target.value = ""; applySearch(); }
         e.target.blur();
@@ -1616,6 +2186,8 @@ function wireUp() {
   });
 
   $("dumplog").addEventListener("click", (e) => { e.preventDefault(); obs.dump(); });
+
+  k8sInit();
 }
 
 wireUp();

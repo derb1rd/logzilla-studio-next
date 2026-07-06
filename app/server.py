@@ -11,6 +11,16 @@
   GET  /api/health       → {"status":"ok", ...}
   POST /api/parse        → ParseRequest  → ParseResult
   POST /api/export       → ExportRequest → файл (с заголовком Content-Disposition)
+
+  K8s Fetch (отдельный опциональный bounded context, см. app/k8s/):
+  GET    /api/k8s/kubeconfigs                    → список сохранённых стендов
+  POST   /api/k8s/kubeconfigs                     → сохранить новый kubeconfig
+  DELETE /api/k8s/kubeconfigs/{slug}               → удалить стенд
+  GET    /api/k8s/kubeconfigs/{slug}/pods          → список подов namespace'а стенда
+  POST   /api/k8s/fetch-and-parse                  → забрать логи + распарсить (снэпшот)
+  GET    /api/k8s/snapshots[?slug=]                → история снэпшотов
+  GET    /api/k8s/snapshots/{id}                   → ParseResult сохранённого снэпшота
+  DELETE /api/k8s/snapshots/{id}                    → удалить снэпшот
 """
 
 from __future__ import annotations
@@ -19,20 +29,37 @@ import argparse
 import json
 import logging
 import mimetypes
+import re
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
 from . import __version__
-from .contract import ContractError, ExportRequest, ParseRequest
+from .contract import ContractError, ExportRequest, ParseRequest, Source
 from .export_service import export
+from .k8s import client as k8s_client
+from .k8s import snapshot_store as k8s_snapshots
+from .k8s import store as k8s_store
+from .k8s.client import K8sClientError
+from .k8s.kubeconfig import KubeconfigError
+from .k8s_contract import FetchAndParseRequest, KubeconfigUploadRequest
 from .logging_setup import log_event, setup_logging
 from .parse_service import parse, parse_all_records
 
 logger = logging.getLogger("logzilla3000.server")
+logger_k8s = logging.getLogger("logzilla3000.k8s")
 
 _WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 _MAX_BODY = 64 * 1024 * 1024  # 64 МБ — защита от чрезмерного ввода (MVP)
+
+# Символьные классы намеренно узкие (без '.', '/', '\\', '%') — первый барьер против
+# path traversal ещё на маршрутизации; окончательная проверка slug/id — в слое
+# хранилища (store.is_safe_slug / snapshot_store), т.к. slug в fetch-and-parse
+# приходит из тела запроса, а не из URL.
+_K8S_PODS_RE = re.compile(r"^/api/k8s/kubeconfigs/([a-z0-9_-]+)/pods$")
+_K8S_KUBECONFIG_SLUG_RE = re.compile(r"^/api/k8s/kubeconfigs/([a-z0-9_-]+)$")
+_K8S_SNAPSHOT_ID_RE = re.compile(r"^/api/k8s/snapshots/([a-z0-9-]+)$")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -77,6 +104,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._send_json({"status": "ok", "service": "logzilla3000", "version": __version__})
             return
+        if path == "/api/k8s/kubeconfigs":
+            self._handle_k8s_list_stands()
+            return
+        m = _K8S_PODS_RE.match(path)
+        if m:
+            self._handle_k8s_list_pods(m.group(1))
+            return
+        if path == "/api/k8s/snapshots":
+            self._handle_k8s_list_snapshots()
+            return
+        m = _K8S_SNAPSHOT_ID_RE.match(path)
+        if m:
+            self._handle_k8s_get_snapshot(m.group(1))
+            return
         self._serve_static(path)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -87,8 +128,24 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_export()
         elif path == "/api/client-log":
             self._handle_client_log()
+        elif path == "/api/k8s/kubeconfigs":
+            self._handle_k8s_upload_kubeconfig()
+        elif path == "/api/k8s/fetch-and-parse":
+            self._handle_k8s_fetch_and_parse()
         else:
             self._send_error_json(404, "NOT_FOUND", f"Неизвестный путь: {path}")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        m = _K8S_KUBECONFIG_SLUG_RE.match(path)
+        if m:
+            self._handle_k8s_delete_stand(m.group(1))
+            return
+        m = _K8S_SNAPSHOT_ID_RE.match(path)
+        if m:
+            self._handle_k8s_delete_snapshot(m.group(1))
+            return
+        self._send_error_json(404, "NOT_FOUND", f"Неизвестный путь: {path}")
 
     def _corr(self) -> str | None:
         return self.headers.get("X-Correlation-Id")
@@ -191,6 +248,152 @@ class Handler(BaseHTTPRequestHandler):
             correlation_id=self._corr(),
         )
         self._send_json({"status": "ok"})
+
+    # --- K8s Fetch -------------------------------------------------------- #
+    def _handle_k8s_list_stands(self) -> None:
+        stands = k8s_store.list_stands()
+        self._send_json({"kubeconfigs": [s.to_dict() for s in stands]})
+
+    def _handle_k8s_upload_kubeconfig(self) -> None:
+        try:
+            body = self._read_body()
+            req = KubeconfigUploadRequest.from_dict(body)
+        except ContractError as e:
+            self._send_error_json(400, "CONTRACT_ERROR", str(e))
+            return
+        try:
+            info = k8s_store.save_stand(req.content, req.display_name)
+        except KubeconfigError as e:
+            self._send_error_json(422, "KUBECONFIG_PARSE_ERROR", str(e))
+            return
+        log_event(logger_k8s, "kubeconfig_added", slug=info.slug, correlation_id=self._corr())
+        self._send_json(info.to_dict())
+
+    def _handle_k8s_delete_stand(self, slug: str) -> None:
+        existed = k8s_store.delete_stand(slug)
+        if not existed:
+            self._send_error_json(404, "KUBECONFIG_NOT_FOUND", f"Стенд '{slug}' не найден")
+            return
+        # Каскад: снэпшоты стенда (в них выгруженные логи) удаляем вместе с ним,
+        # иначе они осиротеют, а одноимённый стенд позже унаследует чужую историю.
+        removed = k8s_snapshots.delete_snapshots_for_slug(slug)
+        log_event(
+            logger_k8s, "kubeconfig_deleted", slug=slug,
+            snapshots_removed=removed, correlation_id=self._corr(),
+        )
+        self._send_json({"status": "ok"})
+
+    def _handle_k8s_list_pods(self, slug: str) -> None:
+        stand = k8s_store.get_stand(slug)
+        if stand is None:
+            self._send_error_json(404, "KUBECONFIG_NOT_FOUND", f"Стенд '{slug}' не найден")
+            return
+        try:
+            ctx = k8s_store.load_context(slug)
+        except (KubeconfigError, OSError) as e:
+            self._send_error_json(422, "KUBECONFIG_PARSE_ERROR", str(e))
+            return
+        try:
+            pods = k8s_client.list_pods(ctx, ctx.namespace)
+        except K8sClientError as e:
+            self._send_error_json(e.http_status, e.code, str(e))
+            return
+        self._send_json({"namespace": ctx.namespace, "pods": [p.to_dict() for p in pods]})
+
+    def _handle_k8s_list_snapshots(self) -> None:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        slug = (qs.get("slug") or [None])[0]
+        snaps = k8s_snapshots.list_snapshots(slug=slug)
+        self._send_json({"snapshots": [s.to_dict() for s in snaps]})
+
+    def _handle_k8s_get_snapshot(self, snapshot_id: str) -> None:
+        result = k8s_snapshots.load_snapshot_result(snapshot_id)
+        if result is None:
+            self._send_error_json(404, "NOT_FOUND", f"Снэпшот '{snapshot_id}' не найден")
+            return
+        self._send_json(result)
+
+    def _handle_k8s_delete_snapshot(self, snapshot_id: str) -> None:
+        existed = k8s_snapshots.delete_snapshot(snapshot_id)
+        if not existed:
+            self._send_error_json(404, "NOT_FOUND", f"Снэпшот '{snapshot_id}' не найден")
+            return
+        self._send_json({"status": "ok"})
+
+    def _handle_k8s_fetch_and_parse(self) -> None:
+        try:
+            body = self._read_body()
+            req = FetchAndParseRequest.from_dict(body)
+        except ContractError as e:
+            self._send_error_json(400, "CONTRACT_ERROR", str(e))
+            return
+
+        stand = k8s_store.get_stand(req.slug)
+        if stand is None:
+            self._send_error_json(404, "KUBECONFIG_NOT_FOUND", f"Стенд '{req.slug}' не найден")
+            return
+        try:
+            ctx = k8s_store.load_context(req.slug)
+        except (KubeconfigError, OSError) as e:
+            self._send_error_json(422, "KUBECONFIG_PARSE_ERROR", str(e))
+            return
+
+        # Склейка нескольких подов в NDJSON — см. k8s_client.build_log_record за
+        # тем, как строки лога превращаются в записи (плоское слияние container_name
+        # для JSON-логов, обёртка {"log": ...} для plain-text). container_name уже
+        # в списке распознаваемых ключей источника на фронте (web/core.js SRC_KEYS)
+        # — фильтр «ИСТОЧНИКИ» подхватывает поды автоматически.
+        lines: list[str] = []
+        partial_errors: list[str] = []
+        for pod in req.pods:
+            try:
+                raw = k8s_client.fetch_pod_logs(ctx, ctx.namespace, pod, req.container, req.since_seconds)
+            except K8sClientError as e:
+                if len(req.pods) > 1:
+                    partial_errors.append(f"{pod}: {e}")
+                    continue
+                self._send_error_json(e.http_status, e.code, str(e))
+                return
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                record = k8s_client.build_log_record(pod, line)
+                lines.append(json.dumps(record, ensure_ascii=False))
+
+        if not lines:
+            if partial_errors:
+                self._send_error_json(502, "K8S_UNREACHABLE", "; ".join(partial_errors))
+            else:
+                self._send_error_json(404, "K8S_POD_NOT_FOUND", "Логи не получены ни для одного пода")
+            return
+
+        raw_text = "\n".join(lines)
+        parse_req = ParseRequest(source=Source(kind="inline", text=raw_text), options=req.parse_options)
+        result = parse(parse_req, correlation_id=self._corr())
+
+        # raw_text кладём В САМ снэпшот, а не только в ответ: иначе повторно открытый
+        # из истории снэпшот приходит без источника, фронт не может пересобрать
+        # ParseRequest, и экспорт такого снэпшота падает с «Сначала выполните
+        # парсинг». Для сравнения «до/после» открытие старого снэпшота — основной
+        # сценарий, поэтому он обязан быть полноценным, а не только просматриваемым.
+        out = result.to_dict()
+        out["raw_text"] = raw_text
+
+        k8s_store.touch_last_used(req.slug)
+        snap_meta = k8s_snapshots.save_snapshot(
+            slug=req.slug, namespace=ctx.namespace, pods=req.pods,
+            since_seconds=req.since_seconds, label=req.snapshot_label,
+            result_dict=out, errors=result.metrics.errors, warnings=result.metrics.warnings,
+        )
+        log_event(
+            logger_k8s, "fetch_and_parse_done", slug=req.slug, pods=req.pods,
+            since_seconds=req.since_seconds, snapshot_id=snap_meta.snapshot_id,
+            records=result.metrics.filtered, correlation_id=self._corr(),
+        )
+        out["snapshot_id"] = snap_meta.snapshot_id
+        if partial_errors:
+            out["k8s_partial_errors"] = partial_errors
+        self._send_json(out)
 
     # --- статика -------------------------------------------------------- #
     def _serve_static(self, path: str) -> None:
