@@ -98,6 +98,24 @@ _KLOG_RE = re.compile(
 )
 _KLOG_LEVEL = {"I": "INFO", "W": "WARN", "E": "ERROR", "F": "FATAL"}
 
+# «Хвост» полей без кавычек, характерный для python-приложений на структурном
+# логгере, который не экранирует пробелы в значении msg (например прокси-сервисы
+# на structlog/logging: "msg=<свободный текст> [user_id=...] category=APP
+# service_name=svc-name app=..."). У category/service_name/app/user_id значения
+# никогда не содержат пробелов, поэтому хвост снимается однозначно — в отличие от
+# самого msg, чьи границы без кавычек не определить.
+_KV_TAIL_RE = re.compile(
+    r"^(?P<body>.*?)"
+    r"(?:\s+user_id=(?P<user_id>\S*))?"
+    r"\s+category=(?P<category>\S+)"
+    r"\s+service_name=(?P<service_name>\S+)"
+    r"\s+app=(?P<app>\S*)"
+    r"\s*$"
+)
+# Свободный текст события в этом же семействе логов идёт под ключом msg= —
+# отрезаем префикс, чтобы message не начинался с "msg=".
+_MSG_PREFIX_RE = re.compile(r"^msg=")
+
 
 def canon_level(token: str) -> str:
     """Приводит распознанный уровень к каноническому виду."""
@@ -267,6 +285,21 @@ def parse_generic_line(line: str) -> Optional[dict[str, Any]]:
             rest = rest[m.end():].lstrip(" \t")
             break
 
+    # 1a. Повторный таймстамп сразу за первым — типично для контейнеризованных
+    #     приложений, где обвязка рантайма (docker/k8s) ставит свой штамп перед
+    #     строкой, уже начинающейся с собственного таймстампа приложения (тот
+    #     же момент времени дважды). Без этого второй таймстамп и уровень после
+    #     него утекали целиком в message, а level/logger терялись.
+    if "timestamp" in rec:
+        for pat in _TS_PATTERNS:
+            m2 = pat.match(rest)
+            if m2:
+                ts2 = m2.group("ts").strip()
+                if ts2 != rec["timestamp"]:
+                    rec["timestamp2"] = ts2
+                rest = rest[m2.end():].lstrip(" \t")
+                break
+
     # 1b. Остаток — целиком JSON-объект ("<ts>\t{json}", экспорт Loki/Grafana/ECS):
     #     поднимаем поля payload на верх записи, чтобы level/service_name/trace_id
     #     стали колонками (а не прятались в строковом message → ломая фильтр уровня
@@ -321,4 +354,22 @@ def parse_generic_line(line: str) -> Optional[dict[str, Any]]:
         rest = rest[m.end():].lstrip()
 
     rec["message"] = rest
+
+    # 5. Известный «хвост» category=.../service_name=.../app=... без кавычек
+    #    (см. _KV_TAIL_RE выше). Срабатывает только когда хвост реально есть —
+    #    случайный "x=1" в прозе такую структуру не образует.
+    tail = _KV_TAIL_RE.match(rec["message"])
+    if tail:
+        if tail.group("category"):
+            rec["category"] = tail.group("category")
+        if tail.group("service_name"):
+            rec["service_name"] = tail.group("service_name")
+        if tail.group("app"):
+            rec["app"] = tail.group("app")
+        if tail.group("user_id"):
+            rec["user_id"] = tail.group("user_id")
+        rec["message"] = tail.group("body")
+
+    rec["message"] = _MSG_PREFIX_RE.sub("", rec["message"], count=1)
+
     return rec

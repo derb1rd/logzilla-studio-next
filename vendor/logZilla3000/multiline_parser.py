@@ -230,6 +230,31 @@ def parse_exception_group(text: str) -> dict[str, Any]:
 
 # ── Format detection helpers (used by detectors.py) ───────────────────────
 
+def _is_dominant_in_large_text(full_text: str, is_relevant_line) -> bool:
+    """Гейт от «поглощения» больших логов одним фрагментом трейсбека/дампа.
+
+    Detection-функции ниже ищут маркер (Traceback/goroutine/ExceptionGroup)
+    только в первых ~30 строках sample — этого достаточно для типичного
+    юзкейса «вставили один трейсбек целиком». Но в многотысячестрочном
+    файле приложения такой маркер может встретиться как один фрагмент среди
+    обычных структурированных записей — и раньше это уводило ВЕСЬ файл в
+    единый traceback/panic/exception_group блок, теряя все остальные записи.
+
+    Для короткого текста (типичный paste) сохраняем старое поведение — маркер
+    сам по себе достаточен. Для длинного текста дополнительно требуем, чтобы
+    релевантные строки (тело трейсбека/дампа) составляли существенную долю
+    ВСЕГО текста, а не только строк сэмпла.
+    """
+    all_lines = full_text.splitlines()
+    if len(all_lines) <= 60:
+        return True
+    non_empty_total = sum(1 for line in all_lines if line.strip())
+    if non_empty_total == 0:
+        return False
+    relevant = sum(1 for line in all_lines if is_relevant_line(line))
+    return relevant / non_empty_total >= 0.3
+
+
 def is_python_traceback(sample_lines: list[str], full_text: str) -> bool:
     """True when the text block is a Python traceback (complete or partial).
 
@@ -239,18 +264,17 @@ def is_python_traceback(sample_lines: list[str], full_text: str) -> bool:
     - Stack frame fragments (≥2 lines starting with 'File "...' or '  File "...')
     """
     head = "\n".join(sample_lines[:30])
-    if _PY_TB_HEADER.search(head):
-        return True
-    if _FLASK_HEADER.search(head):
-        return True
+    has_marker = bool(_PY_TB_HEADER.search(head)) or bool(_FLASK_HEADER.search(head))
     # Stack frame fragments: detect "  File "path", line N, in func" pattern
     frame_lines = sum(
         1 for line in sample_lines[:20]
         if re.match(r'^\s+File "', line) or re.match(r'^\s*File "', line)
     )
-    if frame_lines >= 2:
-        return True
-    return False
+    if not has_marker and frame_lines < 2:
+        return False
+    return _is_dominant_in_large_text(
+        full_text, lambda line: bool(re.match(r'^\s*File "', line))
+    )
 
 
 def is_go_panic(sample_lines: list[str], full_text: str) -> bool:
@@ -263,10 +287,21 @@ def is_go_panic(sample_lines: list[str], full_text: str) -> bool:
         1 for line in sample_lines[:30]
         if re.match(r"^\s+\S+\.go:\d+", line)
     )
-    return go_frame_lines >= 1
+    if go_frame_lines < 1:
+        return False
+    return _is_dominant_in_large_text(
+        full_text,
+        lambda line: bool(re.match(r"^\s+\S+\.go:\d+", line))
+        or bool(_GO_GOROUTINE.match(line.strip())),
+    )
 
 
 def is_exception_group(sample_lines: list[str], full_text: str) -> bool:
     """True when the text block contains an ExceptionGroup."""
     head = "\n".join(sample_lines[:30])
-    return bool(_EG_HEADER.search(head))
+    if not _EG_HEADER.search(head):
+        return False
+    return _is_dominant_in_large_text(
+        full_text,
+        lambda line: bool(_EG_SUBEXC.match(line)) or bool(_EG_HEADER.match(line.strip())),
+    )
