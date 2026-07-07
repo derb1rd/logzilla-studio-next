@@ -312,6 +312,132 @@ class TestReframeTabular(unittest.TestCase):
         self.assertEqual(self.reframe(text), text)
 
 
+class TestDuplicateTimestampAndKvTail(unittest.TestCase):
+    """Контейнеризованные python-приложения (structlog-подобный логгер без
+    кавычек у msg) часто пишут строку вида:
+
+        <ts> <ts повторно> LEVEL msg=<свободный текст> category=APP
+        service_name=svc app=
+
+    Второй таймстамп — штамп рантайма (docker/k8s), совпадающий с собственным
+    таймстампом приложения. Раньше оба (второй ts и LEVEL) целиком утекали в
+    message, а category/service_name терялись. Хвост category=/service_name=/
+    app=[/user_id=] снимается однозначно — эти значения никогда не содержат
+    пробелов, в отличие от самого msg.
+    """
+
+    def test_duplicate_timestamp_collapsed_and_level_extracted(self):
+        line = (
+            "2026-06-30T15:29:35.944+0000 2026-06-30T15:29:35.944+0000 INFO "
+            "msg=Starting gunicorn 23.0.0 category=APP service_name=ais-proxy app="
+        )
+        out = UniversalLogParser().parse(line)
+        rec = out[0]
+        self.assertEqual(rec["timestamp"], "2026-06-30T15:29:35.944+0000")
+        self.assertNotIn("timestamp2", rec)  # совпадающий второй штамп не дублируется
+        self.assertEqual(rec["level"], "INFO")
+        self.assertEqual(rec["message"], "Starting gunicorn 23.0.0")
+        self.assertEqual(rec["category"], "APP")
+        self.assertEqual(rec["service_name"], "ais-proxy")
+        self.assertNotIn("app", rec)  # app="" пустое значение не создаёт поле
+
+    def test_differing_second_timestamp_kept_as_timestamp2(self):
+        line = "2026-06-30T15:29:35.944+0000 2026-06-30T15:29:36.100+0000 INFO msg=slow start"
+        rec = UniversalLogParser().parse(line)[0]
+        self.assertEqual(rec["timestamp"], "2026-06-30T15:29:35.944+0000")
+        self.assertEqual(rec["timestamp2"], "2026-06-30T15:29:36.100+0000")
+
+    def test_user_id_extracted_when_present(self):
+        line = (
+            "2026-07-01T12:30:45.732+0000 2026-07-01T12:30:45.732+0000 INFO "
+            'msg=10.0.3.24:42954 - "POST /api HTTP/1.1" 200 user_id=1 '
+            "category=APP service_name=ais-proxy app="
+        )
+        rec = UniversalLogParser().parse(line)[0]
+        self.assertEqual(rec["user_id"], "1")
+        self.assertEqual(rec["message"], '10.0.3.24:42954 - "POST /api HTTP/1.1" 200')
+
+    def test_no_false_positive_without_tail(self):
+        """Без хвоста category=/service_name=/app= сообщение не трогается."""
+        line = "2026-01-02 03:04:05,123 INFO  [main] com.foo.Bar - started ok"
+        rec = UniversalLogParser().parse(line)[0]
+        self.assertEqual(rec["message"], "started ok")
+        self.assertNotIn("category", rec)
+        self.assertNotIn("service_name", rec)
+
+
+class TestLargeLogWithEmbeddedTraceback(unittest.TestCase):
+    """Большой поток обычных структурированных строк с одним вложенным
+    Python-трейсбеком не должен целиком поглощаться в единый
+    python_traceback/go_panic/exception_group блок — иначе тысячи нормальных
+    записей теряются ради одного фрагмента, случайно попавшего в sample."""
+
+    def _build_mixed_log(self, n_good_lines: int) -> str:
+        good = "\n".join(
+            f"2026-06-30T15:29:{i % 60:02d}.000+0000 2026-06-30T15:29:{i % 60:02d}.000+0000 "
+            f"INFO msg=Doing thing {i} category=APP service_name=ais-proxy app="
+            for i in range(n_good_lines)
+        )
+        traceback_block = (
+            "2026-06-03T08:12:51.951+0000 2026-06-03T08:12:51.951+0000 ERROR "
+            "msg=Exception in worker process exc_info=Traceback (most recent call last):\n"
+            '  File "/opt/application/venv/lib/python3.12/site-packages/gunicorn/arbiter.py", '
+            "line 608, in spawn_worker\n"
+            "    worker.init_process()\n"
+            "grpc._channel._InactiveRpcError: <_InactiveRpcError of RPC that terminated with:"
+        )
+        return good + "\n" + traceback_block + "\n" + good
+
+    def test_mostly_structured_log_not_swallowed_by_traceback(self):
+        text = self._build_mixed_log(200)
+        fmt = FormatDetector().detect(text)
+        self.assertNotEqual(fmt, LogFormat.PYTHON_TRACEBACK)
+        result = UniversalLogParser().parse(text)
+        self.assertGreater(len(result), 100)
+        good = sum(
+            1 for r in result
+            if isinstance(r, dict) and r.get("service_name") == "ais-proxy"
+        )
+        self.assertGreater(good, 100)
+
+    def test_small_pure_traceback_paste_still_detected(self):
+        """Маленький paste, который ЦЕЛИКОМ является трейсбеком, — поведение
+        не меняется: 1 запись, формат python_traceback."""
+        tb = (
+            "Traceback (most recent call last):\n"
+            '  File "/opt/application/venv/lib/python3.12/site-packages/ext_client/sync.py", '
+            "line 24, in __exit__\n"
+            "    self.write_logs(self.messages)\n"
+            "psycopg2.OperationalError: SSL connection has been closed unexpectedly"
+        )
+        self.assertEqual(FormatDetector().detect(tb), LogFormat.PYTHON_TRACEBACK)
+        result = UniversalLogParser().parse(tb)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["type"], "psycopg2.OperationalError")
+
+
+class TestCsvFalsePositiveFromCodeFragment(unittest.TestCase):
+    """Строка вида "foo(a, b, c)" внутри Python-трейсбека проходит формальную
+    проверку "похоже на CSV-шапку" (несколько запятых, каждая «ячейка» похожа
+    на имя). Раньше это в одиночку уводило весь текстовый файл в CSV — теперь
+    требуется ещё и согласованность числа полей в следующих строках."""
+
+    def test_code_call_line_does_not_trigger_csv(self):
+        text = (
+            "2026-06-30T15:29:35.944+0000 INFO msg=Starting category=APP "
+            "service_name=ais-proxy app=\n"
+            "    return _end_unary_response_blocking(state, call, False, None)\n"
+            '  File "/opt/application/venv/lib/python3.12/site-packages/grpc/_channel.py", '
+            "line 1003, in _end_unary_response_blocking\n"
+            "    raise _InactiveRpcError(state)  # pytype: disable=not-instantiable\n"
+            "grpc._channel._InactiveRpcError: boom\n"
+            "2026-06-30T15:29:36.000+0000 INFO msg=Recovered category=APP "
+            "service_name=ais-proxy app="
+        )
+        fmt = FormatDetector().detect(text)
+        self.assertNotEqual(fmt, LogFormat.CSV)
+
+
 class TestPerformance(unittest.TestCase):
     def test_long_line_no_backtracking(self):
         """Длинная строка без '=' не должна вызывать катастрофический бэктрекинг."""

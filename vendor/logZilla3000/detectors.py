@@ -189,10 +189,13 @@ class FormatDetector:
         # (рваные внутренние строки — напр. незакавыченная запятая в timestamp), НО
         # рамка что-то размотала/срезала и первая строка — явная шапка. Тогда всё
         # равно CSV: конвертер разложит рваные строки по col_N, а вложенный JSON
-        # развернётся. Гейт (reframed != stripped + шапка) не даёт ложных CSV из текста.
+        # развернётся. Гейт — reframed != stripped + шапка + СОГЛАСОВАННОСТЬ тела:
+        # одной похожей-на-шапку строки недостаточно (вызов функции вида
+        # "foo(a, b, c)" внутри python-трейсбека тоже проходит _is_header_like) —
+        # нужно, чтобы следующие строки реально делились на похожее число полей.
         if reframed != stripped:
             head = reframed.lstrip().split("\n", 1)[0]
-            if _is_header_like(head):
+            if _is_header_like(head) and self._tabular_body_consistent(reframed):
                 return LogFormat.CSV
 
         # 2.5. Проверяем Loki-prefixed nginx логи
@@ -294,6 +297,45 @@ class FormatDetector:
             pass
 
         return None
+
+    def _tabular_body_consistent(self, reframed: str) -> bool:
+        """Тело после header-like первой строки реально делится на похожее
+        число полей под тем же разделителем.
+
+        Нужно как страховка для «préambула-гейта» в detect(): случайная
+        строка текста, похожая на CSV-шапку (например `foo(a, b, c)` внутри
+        Python-трейсбека — 4 «ячейки», все похожи на имена), не должна сама по
+        себе утаскивать весь текстовый файл в CSV, если дальше идут строки с
+        совершенно другим числом полей.
+        """
+        lines = [ln for ln in reframed.split("\n") if ln.strip()]
+        if len(lines) < 2:
+            return False
+        header = lines[0]
+        body = lines[1:11]
+        if not body:
+            return False
+        for d in (",", ";", "\t", "|"):
+            if d not in header:
+                continue
+            try:
+                header_cells = next(csv.reader(io.StringIO(header), delimiter=d), [])
+            except csv.Error:
+                continue
+            if len(header_cells) < 2:
+                continue
+            header_count = len(header_cells)
+            consistent = 0
+            for row_line in body:
+                try:
+                    row = next(csv.reader(io.StringIO(row_line), delimiter=d), [])
+                except csv.Error:
+                    continue
+                if abs(len(row) - header_count) <= 1:
+                    consistent += 1
+            if consistent >= len(body) * 0.6:
+                return True
+        return False
 
     def _detect_csv(self, sample: list) -> Optional[LogFormat]:
         """Проверка, является ли данные CSV/TSV.
