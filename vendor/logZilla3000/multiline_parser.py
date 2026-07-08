@@ -255,6 +255,67 @@ def _is_dominant_in_large_text(full_text: str, is_relevant_line) -> bool:
     return relevant / non_empty_total >= 0.3
 
 
+# Строки-«связки» между блоками одного chained-трейсбека и усечённые хвосты.
+_PY_TB_CHAIN = re.compile(
+    r"^\s*(?:During handling of the above exception, another exception occurred:"
+    r"|The above exception was the direct cause of the following exception:"
+    r"|\.\.\.\s*\d+\s+more\b"
+    r"|Caused by: )"
+)
+
+
+def _py_tb_bodyish(line: str) -> bool:
+    """Строка выглядит как тело трейсбека: фрейм, код с отступом, заголовок,
+    связка chained-исключений или финальная строка 'ExcType: msg'."""
+    s = line.strip()
+    if not s:
+        return True
+    if re.match(r'^\s*File "', line) or line[:1] in (" ", "\t"):
+        return True
+    if _PY_TB_HEADER.search(line) or _PY_TB_CHAIN.match(line):
+        return True
+    m = _EXC_LINE_RE.match(s)
+    return bool(m and _looks_like_exception_type(m.group("type")))
+
+
+def _is_single_traceback_paste(lines: list[str]) -> bool:
+    """Короткий текст — это ОДИН трейсбек-paste (возможно, chained), а не
+    выгрузка/поток логов с трейсбеком внутри.
+
+    Раньше короткий (≤60 строк) текст захватывался в единый python_traceback
+    безусловно — по одному лишь маркеру. Но выгрузки из логохранилок (docker
+    json-file, journalctl, Kibana CSV, kubectl --timestamps, Loki Explore)
+    почти всегда короткие, и любой трейсбек внутри схлопывал ВСЮ выгрузку в
+    одну запись: соседние лог-строки терялись, фреймы разных трейсбеков
+    слипались в один список («строки слипаются в блоки»).
+
+    Критерий paste: маркер (Traceback/Flask-header/фрейм File) стоит не позже
+    3-й непустой строки (допускаем 1-2 строки обвязки — «ERROR ...» перед
+    трейсбеком), и ≥90% строк после него — тело трейсбека. Chained-трейсбеки
+    (несколько заголовков через «During handling...») остаются одним paste;
+    поток «лог, трейсбек, лог, трейсбек» — уже нет.
+    """
+    nonblank = [line for line in lines if line.strip()]
+    if not nonblank:
+        return False
+    first = None
+    for pos, line in enumerate(nonblank):
+        if (
+            _PY_TB_HEADER.search(line)
+            or _FLASK_HEADER.match(line.strip())
+            or re.match(r'^\s*File "', line)
+        ):
+            first = pos
+            break
+    if first is None or first > 2:
+        return False
+    body = nonblank[first + 1:]
+    if not body:
+        return True
+    good = sum(1 for line in body if _py_tb_bodyish(line))
+    return good >= len(body) * 0.9
+
+
 def is_python_traceback(sample_lines: list[str], full_text: str) -> bool:
     """True when the text block is a Python traceback (complete or partial).
 
@@ -268,10 +329,16 @@ def is_python_traceback(sample_lines: list[str], full_text: str) -> bool:
     # Stack frame fragments: detect "  File "path", line N, in func" pattern
     frame_lines = sum(
         1 for line in sample_lines[:20]
-        if re.match(r'^\s+File "', line) or re.match(r'^\s*File "', line)
+        if re.match(r'^\s*File "', line)
     )
     if not has_marker and frame_lines < 2:
         return False
+    all_lines = full_text.splitlines()
+    if len(all_lines) <= 60:
+        # Короткий текст: захватываем целиком только настоящий paste-трейсбек.
+        # Короткие ВЫГРУЗКИ (docker json-file/journalctl/CSV/kubectl) с
+        # трейсбеком внутри должны уйти в свой формат, а не слипнуться в блок.
+        return _is_single_traceback_paste(all_lines)
     return _is_dominant_in_large_text(
         full_text, lambda line: bool(re.match(r'^\s*File "', line))
     )
