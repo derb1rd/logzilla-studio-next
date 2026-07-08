@@ -438,6 +438,60 @@ class TestCsvFalsePositiveFromCodeFragment(unittest.TestCase):
         self.assertNotEqual(fmt, LogFormat.CSV)
 
 
+class TestVirtualizedListDuplicationRepair(unittest.TestCase):
+    """Копипаст из веб-вьюеров логов с виртуальным скроллом (Kibana/OpenSearch/
+    Grafana Explore) нередко задваивает «шапку» timestamp+timestamp+LEVEL на
+    каждую запись N раз подряд, и только последняя копия несёт реальное msg=.
+    Раньше вся эта дребедень утекала в message одной записи вместо чистого
+    msg= — repair_virtualized_list_duplication схлопывает её до последней
+    содержательной копии."""
+
+    def test_repairs_growing_duplicate_header(self):
+        from logZilla3000.cleaners import repair_virtualized_list_duplication
+
+        corrupted = (
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "msg=заголовки ответа category=APP service_name=ais-proxy app="
+        )
+        repaired = repair_virtualized_list_duplication(corrupted)
+        self.assertEqual(
+            repaired,
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "msg=заголовки ответа category=APP service_name=ais-proxy app=",
+        )
+
+    def test_end_to_end_via_parser(self):
+        corrupted = (
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "2026-06-18T10:59:43.139+0000 2026-06-18T10:59:43.139+0000 DEBUG "
+            "msg=test category=APP service_name=ais-proxy app="
+        )
+        rec = UniversalLogParser().parse(corrupted)[0]
+        self.assertEqual(rec["timestamp"], "2026-06-18T10:59:43.139+0000")
+        self.assertEqual(rec["level"], "DEBUG")
+        self.assertEqual(rec["message"], "test")
+        self.assertEqual(rec["service_name"], "ais-proxy")
+
+    def test_legit_consecutive_lines_untouched(self):
+        """Две настоящие соседние записи (с обычным содержимым между шапкой
+        одной и timestamp следующей) не должны схлопываться."""
+        from logZilla3000.cleaners import repair_virtualized_list_duplication
+
+        legit = (
+            "2026-06-30T15:29:35.944+0000 2026-06-30T15:29:35.944+0000 INFO msg=Starting\n"
+            "2026-06-30T15:29:35.945+0000 2026-06-30T15:29:35.945+0000 INFO msg=Listening\n"
+        )
+        self.assertEqual(repair_virtualized_list_duplication(legit), legit)
+
+    def test_noop_for_plain_text(self):
+        from logZilla3000.cleaners import repair_virtualized_list_duplication
+
+        text = "just a normal line\nand another one"
+        self.assertEqual(repair_virtualized_list_duplication(text), text)
+
+
 class TestPerformance(unittest.TestCase):
     def test_long_line_no_backtracking(self):
         """Длинная строка без '=' не должна вызывать катастрофический бэктрекинг."""

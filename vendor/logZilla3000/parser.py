@@ -10,7 +10,7 @@ import logging
 import os
 from typing import Any, Optional, Union
 
-from .cleaners import LogCleaner
+from .cleaners import LogCleaner, repair_virtualized_list_duplication
 from .detectors import FormatDetector, LogFormat
 from .converters import JSONConverter
 from .sql_formatter import format_sql_fields, unescape_sql_in_json
@@ -187,6 +187,13 @@ class UniversalLogParser:
             Список словарей (для табличных данных) или
             словарь/список (для JSON-данных)
         """
+        # 0. Ремонт копипаста из виртуализированных списков (веб-вьюеры логов с
+        #    виртуальным скроллом дублируют «шапку» timestamp+timestamp+LEVEL на
+        #    каждую запись N раз подряд — см. cleaners.repair_virtualized_list_duplication).
+        #    До детекции формата: иначе тысячи фейковых повторов уровня/времени
+        #    искажают эвристики (logfmt-покрытие, доля LEVEL в сэмпле и т.п.).
+        data = repair_virtualized_list_duplication(data)
+
         # 1. Определение формата по щадяще-очищенным данным (BOM/нули/control).
         #    Детектим ДО полной очистки: она схлопывает пробелы/делает unescape и
         #    может исказить структуру (и сорвать определение CSV со встроенным JSON).
