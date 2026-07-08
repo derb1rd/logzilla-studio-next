@@ -585,6 +585,77 @@ function _virtPaint() {
   if (sample && sample.offsetHeight > 0) _rowH = sample.offsetHeight;
 }
 
+// --- виртуальный скроллер инспектора (контекст/закладки) --------------------
+// Та же проблема, что раньше ловил поток: «Контекст» строит трассу req_id ПО
+// ВСЕЙ сессии без ограничения размера — на busy req_id или долгой сессии это
+// сотни-тысячи <div>, и скролл внутри inspBody начинает тормозить (лишний layout/
+// paint на каждый кадр). Переиспользуем паттерн виртуализации потока (spacer'ы +
+// перерисовка видимого окна по requestAnimationFrame), но список рендерится
+// внутри общего скролл-контейнера inspBody, где ВЫШЕ строк уже есть заголовок
+// (счётчик/label) — поэтому учитываем его высоту при пересчёте видимого окна.
+let _inspRowH = 28;
+let _inspVirtActive = false;
+let _inspScrollRaf = null;
+let _inspLabelH = 0;
+let _inspRowsData = null;    // текущий массив данных виртуализированного списка
+let _inspRowFactory = null;  // (item) => HTMLElement
+
+function _inspVirtPaint() {
+  _inspScrollRaf = null;
+  const body = $("inspBody");
+  const rows = $("insp-v-rows");
+  if (!body || !rows || !_inspRowsData) return;
+  const n = _inspRowsData.length;
+  const viewH = body.clientHeight;
+  const top = Math.max(0, body.scrollTop - _inspLabelH);
+
+  const first = Math.max(0, Math.floor(top / _inspRowH) - VIRT_BUF);
+  const last  = Math.min(n - 1, Math.ceil((top + viewH) / _inspRowH) + VIRT_BUF);
+
+  $("insp-v-top").style.height = (first * _inspRowH) + "px";
+  $("insp-v-bot").style.height = (Math.max(0, n - 1 - last) * _inspRowH) + "px";
+
+  rows.textContent = "";
+  const frag = document.createDocumentFragment();
+  for (let i = first; i <= last; i++) frag.appendChild(_inspRowFactory(_inspRowsData[i]));
+  rows.appendChild(frag);
+
+  const sample = rows.firstElementChild;
+  if (sample && sample.offsetHeight > 0) _inspRowH = sample.offsetHeight;
+}
+
+// Рендерит список строк вкладки инспектора (контекст/закладки) в scrollBody:
+// напрямую — если строк немного, виртуально — если много (см. renderStream).
+// labelEl — необязательный элемент-заголовок (счётчик), вставляется ПЕРЕД списком
+// и остаётся в обычном потоке (не участвует в виртуализации).
+function renderInspList(scrollBody, labelEl, items, rowFactory) {
+  scrollBody.onscroll = null;
+  _inspVirtActive = false;
+  _inspRowsData = null;
+  _inspRowFactory = null;
+  scrollBody.textContent = "";
+  if (labelEl) scrollBody.appendChild(labelEl);
+  _inspLabelH = labelEl ? labelEl.offsetHeight : 0;
+
+  if (items.length > VIRT_THRESH) {
+    _inspVirtActive = true;
+    _inspRowsData = items;
+    _inspRowFactory = rowFactory;
+    scrollBody.insertAdjacentHTML("beforeend",
+      '<div id="insp-v-top"></div><div id="insp-v-rows"></div><div id="insp-v-bot"></div>');
+    scrollBody.onscroll = () => {
+      if (_inspScrollRaf) return;
+      _inspScrollRaf = requestAnimationFrame(_inspVirtPaint);
+    };
+    _inspVirtPaint();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  items.forEach((it) => frag.appendChild(rowFactory(it)));
+  scrollBody.appendChild(frag);
+}
+
 function hiddenLevels() {
   const off = new Set();
   document.querySelectorAll(".lvl").forEach((c) => { if (!c.checked) off.add(c.value); });
@@ -839,7 +910,7 @@ function moveSelection(delta) {
 
 // --- закладки (ручной контекст) ---------------------------------------------
 // id файла-владельца записи: ищем по всем файлам сессии (cross-file). Нужен,
-// чтобы строки закладок были кликабельны через тот же bindCtxRows (data-fid/ri).
+// чтобы строки закладок были кликабельны той же схемой (data-fid/ri), что и контекст.
 function fileIdOf(rec) {
   const f = state.session.files.find((x) => x.records && x.records.includes(rec));
   return f ? f.id : null;
@@ -879,7 +950,7 @@ function updateBookmarkTab() {
 }
 
 // --- инспектор (право) ------------------------------------------------------
-// Экранируем и кавычки: summaryHtml/contextHtml вставляют значения в HTML-атрибуты
+// Экранируем и кавычки: summaryHtml вставляет значения в HTML-атрибуты
 // (data-rid, title), а они приходят из содержимого логов (req_id) и имён файлов.
 // Без экранирования " и ' возможна инъекция атрибута/XSS из лога.
 const _HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -953,17 +1024,16 @@ let _lastInspTab = null;
 function renderTab() {
   const body = $("inspBody");
   const rec = state.selectedRec;
-  if (!rec) { _lastInspRec = null; body.innerHTML = ""; return; }
+  if (!rec) { _lastInspRec = null; body.onscroll = null; body.innerHTML = ""; return; }
   const sameContent = rec === _lastInspRec && state.activeTab === _lastInspTab;
   const prevScroll = body.scrollTop;
   if (state.activeTab === "struct") {
+    body.onscroll = null;   // тут может тянуться виртуализация с предыдущей вкладки
     body.innerHTML = sqlBlockHtml(rec) + tracebackBlockHtml(rec) + jsonHtml(rec) + histoHtml();
   } else if (state.activeTab === "marks") {
-    body.innerHTML = bookmarksHtml();
-    bindBookmarkRows();
+    renderBookmarksTab(body);
   } else {
-    body.innerHTML = contextHtml();
-    bindCtxRows();
+    renderContextTab(body);
   }
   _lastInspRec = rec;
   _lastInspTab = state.activeTab;
@@ -973,66 +1043,80 @@ function renderTab() {
 // Вкладка «Закладки» — плоский список вручную отмеченных записей по всей сессии
 // (в порядке добавления), в том же визуальном ключе, что и «Контекст». Кликабельны
 // (выбор записи, при необходимости — переключение файла); ✕ убирает из закладок.
-function bookmarksHtml() {
+// Список рендерится через renderInspList: виртуализация при большом числе закладок
+// (та же логика, что раньше вешала скролл на длинной трассе контекста, — см. ниже).
+function renderBookmarksTab(body) {
   if (!state.bookmarks.length) {
-    return `<div class="insp-empty">` +
+    body.onscroll = null;
+    body.innerHTML = `<div class="insp-empty">` +
       emptyState("Закладок нет",
         "Откройте запись и нажмите ★ (или клавишу B), чтобы собрать ручной контекст. " +
         "Закладки можно выгрузить отдельно: «только закладки» в панели экспорта.") +
       `</div>`;
+    return;
   }
   const nFiles = new Set(state.bookmarks.map((b) => b.fileId)).size;
   const multi = nFiles > 1;
-  const label = `${ru(state.bookmarks.length)} закладок` + (multi ? ` · ${nFiles} файла` : "");
-  let html = `<div class="histo-label">${label}</div>`;
-  state.bookmarks.forEach((b, n) => {
-    const f = state.session.files.find((x) => x.id === b.fileId);
-    const i = f ? f.records.indexOf(b.rec) : -1;
-    const center = b.rec === state.selectedRec ? " center" : "";
-    const fileBadge = multi && f ? `<span class="ctx-file" title="${escapeHtml(f.name)}">${escapeHtml(shortName(f.name))}</span>` : "";
-    html += `<div class="ctx-row mark-row${multi ? " xfile" : ""}${center}" data-fid="${b.fileId}" data-ri="${i}" data-bn="${n}">` +
-      `<span class="c-n">${i >= 0 ? i + 1 : "—"}</span>` +
-      fileBadge +
-      `<span class="r-lvl ${bucketOf(b.rec)}">${levelOf(b.rec) || "OTHER"}</span>` +
-      `<span class="mark-msg">${summaryHtml(b.rec)}</span>` +
-      `<button class="mark-del" data-bn="${n}" title="Убрать из закладок">✕</button></div>`;
-  });
-  return html;
+  const label = document.createElement("div");
+  label.className = "histo-label";
+  label.textContent = `${ru(state.bookmarks.length)} закладок` + (multi ? ` · ${nFiles} файла` : "");
+  const items = state.bookmarks.map((b, n) => ({ b, n }));
+  renderInspList(body, label, items, (item) => _makeBookmarkRow(item, multi));
 }
 
-// Клик по строке закладки → выбор записи (cross-file через selectRecordIn);
+// Строка закладки: клик → выбор записи (cross-file через selectRecordIn);
 // клик по ✕ убирает из закладок, не открывая запись (stopPropagation).
-function bindBookmarkRows() {
-  const body = $("inspBody");
-  body.querySelectorAll(".mark-del").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const n = +btn.dataset.bn;
-      if (n >= 0 && n < state.bookmarks.length) state.bookmarks.splice(n, 1);
-      obs.action("bookmark_remove", { count: state.bookmarks.length });
-      paintBookmarks();
-      renderInspector();   // перерисует список и счётчик (activeTab остаётся marks)
-    });
-  });
-  body.querySelectorAll(".mark-row[data-fid]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const b = state.bookmarks[+el.dataset.bn];
-      if (b) selectRecordIn(b.fileId, b.rec);
-    });
-  });
-}
+function _makeBookmarkRow({ b, n }, multi) {
+  const f = state.session.files.find((x) => x.id === b.fileId);
+  const i = f ? f.records.indexOf(b.rec) : -1;
+  const row = document.createElement("div");
+  row.className = "ctx-row mark-row" + (multi ? " xfile" : "") + (b.rec === state.selectedRec ? " center" : "");
+  row.dataset.fid = b.fileId;
+  row.dataset.ri = i;
+  row.dataset.bn = n;
 
-// Делает строки контекста кликабельными → выбор той же записи (с учётом
-// файла-источника: data-fid). Cross-file клик переключает активный файл.
-function bindCtxRows() {
-  $("inspBody").querySelectorAll(".ctx-row[data-ri]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const fid = el.dataset.fid || state.session.activeId;
-      const f = state.session.files.find((x) => x.id === fid);
-      const rec = f ? f.records[+el.dataset.ri] : null;
-      selectRecordIn(fid, rec);
-    });
+  const cN = document.createElement("span");
+  cN.className = "c-n";
+  cN.textContent = i >= 0 ? i + 1 : "—";
+  row.appendChild(cN);
+
+  if (multi && f) {
+    const fileBadge = document.createElement("span");
+    fileBadge.className = "ctx-file";
+    fileBadge.title = f.name;
+    fileBadge.textContent = shortName(f.name);
+    row.appendChild(fileBadge);
+  }
+
+  const lvl = document.createElement("span");
+  lvl.className = "r-lvl " + bucketOf(b.rec);
+  lvl.textContent = levelOf(b.rec) || "OTHER";
+  row.appendChild(lvl);
+
+  const msg = document.createElement("span");
+  msg.className = "mark-msg";
+  msg.innerHTML = summaryHtml(b.rec);   // summaryHtml уже экранирует значения из лога
+  row.appendChild(msg);
+
+  const del = document.createElement("button");
+  del.className = "mark-del";
+  del.title = "Убрать из закладок";
+  del.dataset.bn = n;
+  del.textContent = "✕";
+  del.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (n >= 0 && n < state.bookmarks.length) state.bookmarks.splice(n, 1);
+    obs.action("bookmark_remove", { count: state.bookmarks.length });
+    paintBookmarks();
+    renderInspector();   // перерисует список и счётчик (activeTab остаётся marks)
   });
+  row.appendChild(del);
+
+  row.addEventListener("click", () => {
+    const bm = state.bookmarks[n];
+    if (bm) selectRecordIn(bm.fileId, bm.rec);
+  });
+  return row;
 }
 
 // Выделенный SQL-блок инспектора: полная (отформатированная ядром через sqlparse)
@@ -1215,7 +1299,10 @@ function valHtml(key, v, depth = 0) {
 // файлов. Если id нет — контекста нет (соседние строки не показываем: разные
 // процессы вперемешку → шум). Берём из полных окон state.session.files (не из
 // отфильтрованного view), чтобы фильтр уровней не рвал трассу запроса.
-function contextHtml() {
+// Список рендерится через renderInspList: на busy req_id/долгой сессии трасса
+// может насчитывать сотни-тысячи строк — без виртуализации именно это раньше
+// вешало скролл инспектора (см. renderInspList/_inspVirtPaint выше).
+function renderContextTab(body) {
   // Контекст строится от ЯКОРЯ, а не от текущего выбора: клик по строке внутри
   // контекста меняет selectedRec, но НЕ якорь — поэтому список (и его счётчик)
   // стабильны, двигается только подсветка «center». Якорь меняется лишь при
@@ -1227,32 +1314,65 @@ function contextHtml() {
   // — случайный шум, а не контекст запроса. Нет id → честно говорим, что связать
   // не с чем.
   if (!rid) {
-    return `<div class="insp-empty">` +
+    body.onscroll = null;
+    body.innerHTML = `<div class="insp-empty">` +
       emptyState("Нет req_id / trace_id",
         "У записи нет идентификатора запроса — связать не с чем. " +
         "Контекст показывает только строки одного req_id по всей сессии.") +
       `</div>`;
+    return;
   }
   const sessionFiles = state.session.files
     .filter((f) => f.status === "parsed")
     .map((f) => ({ fileId: f.id, name: f.name, records: f.records }));
   const rows = crossContext(sessionFiles, rid);   // [{ fileId, name, i, rec }]
   const nFiles = new Set(rows.map((r) => r.fileId)).size;
-  const label = `req_id = ${escapeHtml(rid)} · ${ru(rows.length)} строк` + (nFiles > 1 ? ` · ${nFiles} файла` : "");
   const multi = nFiles > 1;
-  let html = `<div class="histo-label">${label}</div>`;
-  for (const { fileId, name, i, rec } of rows) {
-    // Подсвечиваем строку, которую сейчас инспектируем (selectedRec), — она ходит
-    // внутри СТАБИЛЬНОГО по якорю списка.
-    const center = rec === state.selectedRec ? " center" : "";
-    const fileBadge = multi ? `<span class="ctx-file" title="${escapeHtml(name)}">${escapeHtml(shortName(name))}</span>` : "";
-    html += `<div class="ctx-row${multi ? " xfile" : ""}${center}" data-fid="${fileId}" data-ri="${i}">` +
-      `<span class="c-n">${i + 1}</span>` +
-      fileBadge +
-      `<span class="r-lvl ${bucketOf(rec)}">${levelOf(rec) || "OTHER"}</span>` +
-      `<span>${summaryHtml(rec)}</span></div>`;
+  const label = document.createElement("div");
+  label.className = "histo-label";
+  label.textContent = `req_id = ${rid} · ${ru(rows.length)} строк` + (multi ? ` · ${nFiles} файла` : "");
+  renderInspList(body, label, rows, (item) => _makeCtxRow(item, multi));
+}
+
+// Строка контекста: клик → выбор той же записи (с учётом файла-источника);
+// cross-file клик переключает активный файл (через selectRecordIn).
+function _makeCtxRow({ fileId, name, i, rec }, multi) {
+  const row = document.createElement("div");
+  // Подсвечиваем строку, которую сейчас инспектируем (selectedRec), — она ходит
+  // внутри СТАБИЛЬНОГО по якорю списка.
+  row.className = "ctx-row" + (multi ? " xfile" : "") + (rec === state.selectedRec ? " center" : "");
+  row.dataset.fid = fileId;
+  row.dataset.ri = i;
+
+  const cN = document.createElement("span");
+  cN.className = "c-n";
+  cN.textContent = i + 1;
+  row.appendChild(cN);
+
+  if (multi) {
+    const fileBadge = document.createElement("span");
+    fileBadge.className = "ctx-file";
+    fileBadge.title = name;
+    fileBadge.textContent = shortName(name);
+    row.appendChild(fileBadge);
   }
-  return html;
+
+  const lvl = document.createElement("span");
+  lvl.className = "r-lvl " + bucketOf(rec);
+  lvl.textContent = levelOf(rec) || "OTHER";
+  row.appendChild(lvl);
+
+  const msg = document.createElement("span");
+  msg.innerHTML = summaryHtml(rec);   // summaryHtml уже экранирует значения из лога
+  row.appendChild(msg);
+
+  row.addEventListener("click", () => {
+    const fid = fileId || state.session.activeId;
+    const f = state.session.files.find((x) => x.id === fid);
+    const r = f ? f.records[i] : null;
+    selectRecordIn(fid, r);
+  });
+  return row;
 }
 
 // гистограмма — распределение выбранного уровня по окну предпросмотра (20 бинов)
