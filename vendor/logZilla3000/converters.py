@@ -13,6 +13,8 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
+from .message_expander import object_depth_exceeds, source_may_exceed_depth
+
 # Строгие шаблоны числа для коэрции типов. Намеренно НЕ допускают подчёркивания:
 # int()/float() трактуют '_' как разделитель разрядов, из-за чего id вроде
 # '1779287397304638751_85e89394' разбирается как 85e89394 → переполнение в inf,
@@ -311,12 +313,21 @@ class JSONConverter:
                 continue
             try:
                 obj = _loads_finite(line)
+                if source_may_exceed_depth(line) and object_depth_exceeds(obj):
+                    # Патологическая вложенность уронит рекурсивную нормализацию
+                    # и раскрытие ниже по конвейеру — уводим строку в фолбэк.
+                    raise ValueError("nesting depth limit exceeded")
                 if self.normalize_keys and isinstance(obj, dict):
                     obj = self._normalize_dict_keys(obj)
                 result.append(obj)
-            except (json.JSONDecodeError, ValueError):
-                # Пропускаем невалидные строки
-                continue
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                # Не-JSON строка в JSON-потоке (смешанный лог, обрезанная
+                # запись, запредельная вложенность). Раньше молча выбрасывалась
+                # — а обрезанная ERROR-строка часто и есть самое интересное
+                # место лога. Разбираем как текстовую строку (timestamp/level
+                # извлекаются), в худшем случае — {"message": line}.
+                from .text_parser import parse_generic_line
+                result.append(parse_generic_line(line) or {"message": line})
         return result
 
     def convert_json_to_json(self, data: str) -> Any:

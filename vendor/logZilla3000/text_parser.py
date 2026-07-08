@@ -21,7 +21,19 @@ import json
 import re
 from typing import Any, Optional
 
-from .message_expander import _decode_unicode_escapes, _expand_nested_strings
+from .message_expander import (
+    _decode_unicode_escapes,
+    _expand_nested_strings,
+    object_depth_exceeds,
+    source_may_exceed_depth,
+)
+from .multiline_parser import (
+    _PY_TB_HEADER,
+    _GO_PANIC_LINE,
+    _GO_GOROUTINE,
+    _extract_py_exception,
+    _extract_frames,
+)
 
 # --- Уровни логирования: распознавание и канонизация ----------------------
 # Канонизируем синонимы к одному виду, чтобы фильтрация по уровню и группировка
@@ -153,9 +165,14 @@ def _json_object_payload(text: str) -> Optional[dict]:
         return None
     try:
         obj = json.loads(s)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
-    return obj if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    if source_may_exceed_depth(s) and object_depth_exceeds(obj):
+        # Бомба вложенности — оставляем строкой message (см. object_depth_exceeds)
+        return None
+    return obj
 
 
 def _parse_klog(line: str) -> Optional[dict[str, Any]]:
@@ -256,6 +273,118 @@ def enrich_network_error(rec: dict[str, Any]) -> dict[str, Any]:
         rec.setdefault("level", "ERROR")
 
     return rec
+
+
+# ── Склейка multiline в потоке ──────────────────────────────────────────────
+# Одно общее правило вместо частных случаев: строка без структурной «головы»
+# (нет ни таймстампа, ни уровня) — это ПРОДОЛЖЕНИЕ, а не запись. Начало блока
+# распознаётся по маркерам исключений (Python/Java/Go); всё headless после
+# маркера клеится к блоку до следующей структурной строки. Читаемость выхода:
+# message записи остаётся чистой строкой лога, тело блока уходит в traceback,
+# извлечённые type/frames — отдельными полями (как у whole-doc парсера).
+#
+# Обёрнутый заголовок Java-потока не считается началом: маркеры покрывают
+# начало исключения, кадры и связки, а НЕ произвольный текст — прозаические
+# headless-строки вне блока остаются самостоятельными {"message": ...}.
+_BLOCK_START_RE = re.compile(
+    r"^(?:Traceback \(most recent call last\):"          # python
+    r"|Exception Group Traceback"                         # python 3.11 EG
+    r"|During handling of the above exception"            # python chained
+    r"|The above exception was the direct cause"          # python chained
+    r'|File "'                                            # python frame (отступ снят clean'ом)
+    r"|panic: |fatal error: |http: panic serving"         # go
+    r"|goroutine \d+ \[[^\]]+\]:"                         # go dump
+    r"|\[signal "                                         # go signal line
+    r"|Exception in thread \S+"                           # java
+    r"|at [\w$.<>/]+\("                                   # java frame
+    r"|Caused by: "                                       # java chained
+    r"|\.\.\.\s*\d+\s+more\b"                             # java elided
+    r"|(?:[A-Za-z_][\w$.]*\.)?[A-Z]\w*(?:Error|Exception)\b)"  # ExcType[: msg]
+)
+
+
+def _apply_block(rec: dict[str, Any], block: list[str]) -> None:
+    """Прикрепляет накопленный блок к записи: traceback + type/frames/level."""
+    text = "\n".join(block)
+    if not text:
+        return
+    rec["traceback"] = text
+
+    exc_type, exc_msg = _extract_py_exception(block)
+    if exc_type:
+        rec.setdefault("type", exc_type)
+        if exc_msg:
+            rec.setdefault("message", exc_msg)
+
+    frames = _extract_frames(text)
+    if frames:
+        rec.setdefault("frames", frames)
+
+    if _PY_TB_HEADER.search(text) or exc_type:
+        rec.setdefault("level", "ERROR")
+    elif _GO_PANIC_LINE.search(text) or _GO_GOROUTINE.search(text):
+        rec.setdefault("type", "panic")
+        rec.setdefault("level", "FATAL")
+    else:
+        rec.setdefault("level", "ERROR")
+
+
+def parse_text_stream(lines: list[str]) -> list[dict[str, Any]]:
+    """Разбирает поток текстовых строк со склейкой multiline-блоков.
+
+    Правила (в порядке применения к каждой строке):
+    1. Строка со структурной головой (parse_generic_line) — новая запись,
+       открытый блок закрывается.
+    2. Блок открыт — строка клеится к нему (продолжение).
+    3. Строка-маркер начала блока (_BLOCK_START_RE) — блок открывается и
+       клеится к предыдущей записи (исключение принадлежит строке лога,
+       которая его залогировала — семантика Filebeat/Fluentd). Если записей
+       ещё нет или у предыдущей уже есть traceback — блок становится
+       самостоятельной записью.
+    4. Прочие headless-строки — самостоятельные {"message": ...} (проза
+       не склеивается в блоки).
+    """
+    results: list[dict[str, Any]] = []
+    block_anchor: Optional[dict[str, Any]] = None
+    block_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal block_anchor, block_lines
+        if block_anchor is not None:
+            _apply_block(block_anchor, block_lines)
+        block_anchor = None
+        block_lines = []
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if is_export_metadata(line):
+            continue
+
+        rec = parse_generic_line(line)
+        if rec is not None:
+            flush()
+            results.append(enrich_network_error(rec))
+            continue
+
+        if block_anchor is not None:
+            block_lines.append(line)
+            continue
+
+        if _BLOCK_START_RE.match(line):
+            if results and "traceback" not in results[-1]:
+                block_anchor = results[-1]
+            else:
+                block_anchor = {"message": line}
+                results.append(block_anchor)
+            block_lines.append(line)
+            continue
+
+        results.append(enrich_network_error({"message": line}))
+
+    flush()
+    return results
 
 
 def parse_generic_line(line: str) -> Optional[dict[str, Any]]:

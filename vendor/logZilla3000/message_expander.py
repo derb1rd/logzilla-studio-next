@@ -135,9 +135,14 @@ def _try_parse_json(value: str) -> Optional[Any]:
         return None
 
     try:
-        return json.loads(stripped)
-    except (json.JSONDecodeError, ValueError):
+        parsed = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
+    if source_may_exceed_depth(stripped) and object_depth_exceeds(parsed):
+        # Патологическая вложенность уронит рекурсивное раскрытие ниже по
+        # конвейеру — считаем строку неразбираемой (останется как есть).
+        return None
+    return parsed
 
 
 # Паттерн для обнаружения протобаф-подобных блоков: [field: "value"\n...]
@@ -297,12 +302,46 @@ def _try_parse_python_repr(value: str) -> Optional[Any]:
         result = ast.literal_eval(sanitized)
         # Убеждаемся, что результат — dict или list
         if isinstance(result, (dict, list)):
+            if source_may_exceed_depth(sanitized) and object_depth_exceeds(result):
+                # См. _try_parse_json: не пускаем бомбу вложенности в конвейер.
+                return None
             # Восстанавливаем плейсхолдеры
             result = _restore_protobuf_placeholders(result, placeholders)
             return result
         return None
-    except (ValueError, SyntaxError):
+    except (ValueError, SyntaxError, RecursionError, MemoryError):
         return None
+
+
+DEPTH_LIMIT = 150
+
+
+def source_may_exceed_depth(text: str, limit: int = DEPTH_LIMIT) -> bool:
+    """Дешёвый предфильтр перед object_depth_exceeds: вложенность распарсенного
+    объекта не может превышать число открывающих скобок в исходной строке.
+    Обычные лог-строки содержат единицы скобок — полный обход не нужен."""
+    return text.count("{") + text.count("[") > limit
+
+
+def object_depth_exceeds(obj: Any, limit: int = DEPTH_LIMIT) -> bool:
+    """True, если вложенность dict/list глубже limit (итеративно, без рекурсии).
+
+    Общий предохранитель для всего конвейера: раскрытие/нормализация вложенных
+    структур рекурсивны, и патологическая вложенность (например, JSON-бомба
+    '{"a":{"a":{... x1000}}}') роняла весь парс RecursionError'ом. Реальные
+    логи глубже пары десятков уровней не бывают — такое значение честнее
+    оставить строкой, чем уронить файл.
+    """
+    stack = [(obj, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values())
+        elif isinstance(node, list):
+            stack.extend((v, depth + 1) for v in node)
+    return False
 
 
 def _try_parse_string_value(value: str) -> Any:

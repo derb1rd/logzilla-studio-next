@@ -331,7 +331,11 @@ class FormatDetector:
                     row = next(csv.reader(io.StringIO(row_line), delimiter=d), [])
                 except csv.Error:
                     continue
-                if abs(len(row) - header_count) <= 1:
+                # len(row) >= 2 обязателен: строка вовсе без разделителя (проза)
+                # не должна считаться «согласованной» с 2-колоночной шапкой —
+                # иначе любой текст со случайной запятой в одной строке уезжал
+                # в CSV, а строки до «шапки» терялись как преамбула.
+                if len(row) >= 2 and abs(len(row) - header_count) <= 1:
                     consistent += 1
             if consistent >= len(body) * 0.6:
                 return True
