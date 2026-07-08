@@ -387,17 +387,56 @@ def parse_text_stream(lines: list[str]) -> list[dict[str, Any]]:
     return results
 
 
+# Префикс docker-compose/podman-compose: "web_1  | payload" / "api | payload".
+# Разбирается как элемент грамматики головы (а не документный пилер): префикс
+# принимается ТОЛЬКО если остаток строки сам разобрался (ts/level/JSON-payload),
+# поэтому ложных срабатываний на прозе с '|' не бывает, а имя сервиса
+# сохраняется в поле container, не теряясь при снятии.
+_COMPOSE_PREFIX_RE = re.compile(r"^(?P<container>[A-Za-z][\w.-]{0,63})\s*\|\s+")
+
+# Маркеры CRI/containerd (kubectl logs без --timestamps=false, crictl logs):
+# "<ts> stdout F payload" / "<ts> stderr P partial". Поток — диагностически
+# ценное поле (stderr!), маркер фрагмента F/P — служебный шум.
+_CRI_MARKER_RE = re.compile(r"^(?P<stream>stdout|stderr)\s+[FP]\s+")
+
+
 def parse_generic_line(line: str) -> Optional[dict[str, Any]]:
     """Разбирает одну строку текстового лога в структурированную запись.
 
     Возвращает dict с частью полей {timestamp, level, thread, logger, message}
     либо None, если строка не выглядит как структурированный лог (нет ни
     таймстампа, ни уровня в голове).
+
+    Обёртки контейнерных рантаймов разбираются как часть грамматики головы:
+    префикс docker-compose ("web_1 | ...") даёт поле container, маркеры CRI
+    ("<ts> stdout F ...") — поле stream; payload после них разбирается обычным
+    порядком (в т.ч. подъём JSON-объекта).
     """
     line = line.strip()
     if not line:
         return None
 
+    m = _COMPOSE_PREFIX_RE.match(line)
+    if m:
+        rest = line[m.end():]
+        rec = _parse_generic_core(rest)
+        if rec is None:
+            # Payload без собственной головы, но целиком JSON-объект
+            # ("web_1 | {json}") — поднимаем поля, как в ветке "<ts>\t{json}".
+            payload = _json_object_payload(rest)
+            if payload is not None:
+                payload = _decode_unicode_escapes(_expand_nested_strings(payload))
+                rec = {_norm_json_key(k): v for k, v in payload.items()}
+        if rec is not None:
+            rec.setdefault("container", m.group("container"))
+            return rec
+        # Префикс не подтвердился содержимым — разбираем строку как есть.
+
+    return _parse_generic_core(line)
+
+
+def _parse_generic_core(line: str) -> Optional[dict[str, Any]]:
+    """Тело разбора головы строки (без обёрток): ts → level → thread → logger."""
     # klog имеет собственную жёсткую грамматику — проверяем первой.
     klog = _parse_klog(line)
     if klog is not None:
@@ -413,6 +452,15 @@ def parse_generic_line(line: str) -> Optional[dict[str, Any]]:
             rec["timestamp"] = m.group("ts").strip()
             rest = rest[m.end():].lstrip(" \t")
             break
+
+    # 1a'. Маркеры CRI/containerd сразу за таймстампом: "<ts> stdout F payload".
+    #      Поток сохраняем полем, маркер фрагмента снимаем — payload дальше
+    #      разбирается обычным порядком (двойной ts, JSON-объект, level...).
+    if "timestamp" in rec:
+        m = _CRI_MARKER_RE.match(rest)
+        if m:
+            rec["stream"] = m.group("stream")
+            rest = rest[m.end():].lstrip(" \t")
 
     # 1a. Повторный таймстамп сразу за первым — типично для контейнеризованных
     #     приложений, где обвязка рантайма (docker/k8s) ставит свой штамп перед
