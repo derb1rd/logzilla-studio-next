@@ -242,6 +242,10 @@ class UniversalLogParser:
         # 4b. Схлопывание подряд идущих одинаковых записей → repeat_count
         result = self._collapse_repeated_records(result, fmt)
 
+        # 4c. Конверты API хранилищ (Loki query_range, ES/OS _search) —
+        #     один JSON-объект разворачивается в список записей.
+        result = self.converter.explode_known_envelopes(result)
+
         # 5. Распаковка JSON-колонок (CSV/TSV) + раскрытие вложенных JSON в message
         result = self._expand_json_columns(result, fmt)
         result = expand_message_fields(result, enabled=self.expand_message)
@@ -327,6 +331,7 @@ class UniversalLogParser:
 
         result = self._convert(cleaned, fmt)
         result = self._collapse_repeated_records(result, fmt)
+        result = self.converter.explode_known_envelopes(result)
         result = self._expand_json_columns(result, fmt)
         result = expand_message_fields(result, enabled=self.expand_message)
         result = deep_expand(result, enabled=self.expand_message)
