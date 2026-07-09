@@ -344,6 +344,16 @@ def is_python_traceback(sample_lines: list[str], full_text: str) -> bool:
     )
 
 
+# Строка, с которой начинается сам Go-дамп (а не лог перед ним). Паника,
+# напечатанная стандартным Go-логгером, несёт его timestamp — допускаем
+# опциональный префикс (как в _GO_PANIC_LINE).
+_GO_DUMP_START = re.compile(
+    r"^(?:(?:\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?"
+    r"(?:http:\s+)?panic(?:\s+serving\s+\S+)?:\s"
+    r"|fatal error: |goroutine \d+ \[|\[signal )"
+)
+
+
 def is_go_panic(sample_lines: list[str], full_text: str) -> bool:
     """True when the text block is a Go goroutine dump or panic output."""
     head = "\n".join(sample_lines[:30])
@@ -356,6 +366,14 @@ def is_go_panic(sample_lines: list[str], full_text: str) -> bool:
     )
     if go_frame_lines < 1:
         return False
+    all_lines = full_text.splitlines()
+    if len(all_lines) <= 60:
+        # Короткий текст — захватываем целиком только если ДОКУМЕНТ И ЕСТЬ дамп
+        # (первая непустая строка — panic/goroutine/signal). «Лог-строки + panic
+        # после них» уходят в text-путь: там склейщик прикрепит дамп к записи,
+        # не потеряв предшествующие строки (whole-doc парсер их выбрасывает).
+        first = next((l for l in all_lines if l.strip()), "")
+        return bool(_GO_DUMP_START.match(first.strip()))
     return _is_dominant_in_large_text(
         full_text,
         lambda line: bool(re.match(r"^\s+\S+\.go:\d+", line))

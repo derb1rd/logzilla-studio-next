@@ -579,8 +579,10 @@ class TestEdgeCases(unittest.TestCase):
         data = '{"key": "value1"}\ninvalid json\n{"key": "value2"}'
         result = parser.parse(data)
         self.assertIsInstance(result, list)
-        # Невалидная строка должна быть пропущена
-        self.assertEqual(len(result), 2)
+        # Невалидная строка не выбрасывается молча (no-loss), а сохраняется
+        # как текстовая запись между соседними JSON-записями.
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[1], {"message": "invalid json"})
 
 
 class TestSQLFormatter(unittest.TestCase):

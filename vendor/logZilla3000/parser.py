@@ -15,7 +15,7 @@ from .detectors import FormatDetector, LogFormat
 from .converters import JSONConverter
 from .sql_formatter import format_sql_fields, unescape_sql_in_json
 from .message_expander import expand_message_fields, deep_expand, group_infra_fields, strip_k8s_fields
-from .text_parser import parse_generic_line, is_export_metadata, enrich_network_error
+from .text_parser import parse_text_stream
 from .multiline_parser import parse_python_traceback, parse_go_panic, parse_exception_group
 
 logger = logging.getLogger(__name__)
@@ -468,30 +468,18 @@ class UniversalLogParser:
             return self._convert_text_auto(cleaned)
 
     def _convert_text_auto(self, cleaned: str) -> list[dict[str, Any]]:
-        """Конвертация текста без паттерна — структурный разбор по «голове» строки.
+        """Конвертация текста без паттерна — структурный разбор по «голове» строки
+        со склейкой multiline-блоков (см. text_parser.parse_text_stream).
 
-        Для каждой строки пытаемся выделить timestamp/level/thread/logger и
-        остаток как message (parse_generic_line). Если структуры нет —
-        оборачиваем строку как {"message": line}.
+        Строка со структурной головой (timestamp/level) — запись; трейсбек/panic
+        после неё клеится в её traceback-поле; прочие headless-строки остаются
+        самостоятельными {"message": line}.
 
         Раньше здесь работал extract_fields, который регэкспами выдёргивал любые
         IP/URL/3-значные числа: миллисекунды попадали в http_status, фрагменты
         {...} — в json_snippet. Это и был основной источник «плохого распарса».
         """
-        lines = cleaned.split("\n")
-        results: list[dict[str, Any]] = []
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            # Преамбула экспорта Loki/Grafana — не лог-запись, в предпросмотр не берём.
-            if is_export_metadata(line):
-                continue
-            rec = parse_generic_line(line)
-            if rec is None:
-                rec = {"message": line}
-            results.append(enrich_network_error(rec))
-        return results
+        return parse_text_stream(cleaned.split("\n"))
 
     def _expand_json_columns(self, result: Any, fmt: LogFormat) -> Any:
         """Для CSV/TSV разворачивает колонки-JSON-строки в плоские поля.
