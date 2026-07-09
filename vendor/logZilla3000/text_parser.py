@@ -275,6 +275,73 @@ def enrich_network_error(rec: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
+# ── Второй проход: сырая строка приложения внутри поля записи ───────────────
+# Сборщики логов кладут исходную строку приложения в строковое поле конверта:
+# docker json-file → log, CloudWatch → @message, GCP Logging → textPayload,
+# ECS → event.original, Kibana CSV → колонка message. Внутри лежит
+# "2025-01-15 10:30:00,123 - myapp.db - ERROR - Query failed" — и без второго
+# прохода timestamp/level/logger остаются замурованными в строке (фильтр по
+# уровню в предпросмотре не работает). Симметрично deep_expand (JSON-в-строке),
+# этот проход разворачивает ТЕКСТ-в-строке через ту же грамматику головы.
+#
+# Гейт от прозы: подъём только если в голове значения распознался timestamp —
+# «Information about the system» и «Error: disk full» не трогаются.
+_RAW_LINE_CARRIERS: tuple[str, ...] = (
+    "message", "msg", "log", "text_payload", "textpayload", "event_original",
+)
+
+
+def _lift_raw_line_field(rec: dict[str, Any], key: str) -> None:
+    value = rec.get(key)
+    if not isinstance(value, str):
+        return
+    stripped = value.strip()
+    if not stripped:
+        return
+    # Многострочное значение (строка + трейсбек в одной ячейке): голову
+    # разбираем по первой строке, хвост сохраняем в remainder.
+    first, _sep, rest = stripped.partition("\n")
+    parsed = parse_generic_line(first.strip())
+    if not parsed or "timestamp" not in parsed:
+        return
+
+    remainder = parsed.pop("message", "")
+    if rest:
+        remainder = f"{remainder}\n{rest}" if remainder else rest
+    for k, v in parsed.items():
+        rec.setdefault(k, v)
+
+    if key == "message":
+        rec["message"] = remainder
+    elif "message" not in rec:
+        # Носитель без отдельного message — остаток становится message,
+        # поле-конверт убираем (читаемый выход без дублей).
+        del rec[key]
+        rec["message"] = remainder
+    else:
+        rec[key] = remainder
+
+
+def expand_raw_line_fields(data: Any, enabled: bool = True) -> Any:
+    """Разворачивает сырую лог-строку внутри полей-носителей записи.
+
+    Извлечённые timestamp/level/logger добавляются в запись без перезаписи
+    существующих полей (setdefault); значение носителя заменяется чистым
+    остатком сообщения. No-op для не-строк, многострочных блоков без головы
+    и значений без таймстампа в голове.
+    """
+    if not enabled:
+        return data
+    records = data if isinstance(data, list) else [data]
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for key in _RAW_LINE_CARRIERS:
+            if key in rec:
+                _lift_raw_line_field(rec, key)
+    return data
+
+
 # ── Склейка multiline в потоке ──────────────────────────────────────────────
 # Одно общее правило вместо частных случаев: строка без структурной «головы»
 # (нет ни таймстампа, ни уровня) — это ПРОДОЛЖЕНИЕ, а не запись. Начало блока

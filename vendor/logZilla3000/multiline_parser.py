@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .cleaners import _is_header_like
+
 # ── Detection patterns ─────────────────────────────────────────────────────
 
 # Python "Traceback (most recent call last):" — universal marker.
@@ -308,6 +310,11 @@ def _is_single_traceback_paste(lines: list[str]) -> bool:
             first = pos
             break
     if first is None or first > 2:
+        return False
+    if first > 0 and _is_header_like(nonblank[0]):
+        # Документ начинается с CSV-подобной шапки — это табличная выгрузка
+        # с трейсбеком в ячейке, а не paste. Пусть решает CSV-детекция;
+        # если она не подтвердится — text-путь склеит блок сам.
         return False
     body = nonblank[first + 1:]
     if not body:
