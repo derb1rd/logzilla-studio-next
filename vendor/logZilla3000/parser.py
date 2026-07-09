@@ -19,7 +19,7 @@ from .detectors import FormatDetector, LogFormat
 from .converters import JSONConverter
 from .sql_formatter import format_sql_fields, unescape_sql_in_json
 from .message_expander import expand_message_fields, deep_expand, group_infra_fields, strip_k8s_fields
-from .text_parser import parse_text_stream
+from .text_parser import parse_text_stream, expand_raw_line_fields
 from .multiline_parser import parse_python_traceback, parse_go_panic, parse_exception_group
 
 logger = logging.getLogger(__name__)
@@ -248,6 +248,11 @@ class UniversalLogParser:
         # 5b. Рекурсивное вскрытие структуры: достаём JSON, зарытый в любой строковой
         #     колонке/поле (event.original, _source, вложенный JSON-в-строке).
         result = deep_expand(result, enabled=self.expand_message)
+        # 5b'. Сырая строка приложения внутри поля-носителя (log/@message/
+        #      textPayload/event.original) → timestamp/level/logger наверх,
+        #      носитель — чистый остаток message. Симметрично deep_expand,
+        #      но для ТЕКСТА-в-строке.
+        result = expand_raw_line_fields(result, enabled=self.expand_message)
         # 5c. Инфраструктурные поля (k8s/docker/под/неймспейс/дубль original) →
         #     в _meta, чтобы наверху остался лог сервиса.
         result = group_infra_fields(result, enabled=self.expand_message)
@@ -325,6 +330,7 @@ class UniversalLogParser:
         result = self._expand_json_columns(result, fmt)
         result = expand_message_fields(result, enabled=self.expand_message)
         result = deep_expand(result, enabled=self.expand_message)
+        result = expand_raw_line_fields(result, enabled=self.expand_message)
         result = group_infra_fields(result, enabled=self.expand_message)
         if self.strip_k8s:
             result = strip_k8s_fields(result)
