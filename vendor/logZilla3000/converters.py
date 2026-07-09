@@ -113,6 +113,28 @@ _LOGFMT_PAIR = re.compile(
 )
 
 
+def _iso_from_epoch(raw: Any) -> Optional[str]:
+    """Epoch-таймстамп конверта (наносекунды Loki; на всякий — мс/сек) → ISO-8601 UTC."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if value >= 10**16:        # наносекунды (Loki API)
+        seconds = value / 1e9
+    elif value >= 10**12:      # миллисекунды
+        seconds = value / 1e3
+    else:                      # секунды
+        seconds = float(value)
+    try:
+        from datetime import timezone
+        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return dt.isoformat().replace("+00:00", "Z")
+
+
 def _nil(value: Optional[str]) -> Optional[str]:
     """NILVALUE RFC5424: '-' означает отсутствие значения → None."""
     return None if value == "-" else value
@@ -356,6 +378,103 @@ class JSONConverter:
             ]
 
         return obj
+
+    # ── Эксплодеры конвертов API хранилищ ────────────────────────────────────
+    # Сырые ответы Loki (/loki/api/v1/query_range) и Elasticsearch/OpenSearch
+    # (_search) — это ОДИН JSON-объект-конверт, внутри которого зарыт список
+    # записей. Без разворачивания весь ответ остаётся одной гигантской
+    # вложенной записью: ни фильтра по уровню, ни нормальной таблицы.
+
+    def explode_known_envelopes(self, obj: Any) -> Any:
+        """Разворачивает известные конверты API-ответов хранилищ в записи.
+
+        Поддержаны (по структурной сигнатуре, ключи уже нормализованы):
+        - Loki query_range: data.result[].values = [[epoch_ns, line], ...];
+          labels потока добавляются в записи (setdefault), naноsecond-epoch
+          конвертируется в ISO-timestamp, сама строка разбирается как
+          JSON-payload или текстовая голова.
+        - ES/OpenSearch _search: hits.hits[].source становится записью
+          (+ id/index через setdefault).
+
+        Для всего остального — no-op (возвращает объект как есть).
+        """
+        if not isinstance(obj, dict):
+            return obj
+        records = self._explode_loki(obj)
+        if records is None:
+            records = self._explode_es_hits(obj)
+        return obj if records is None else records
+
+    def _explode_loki(self, obj: dict) -> Optional[list]:
+        data = obj.get("data")
+        if not isinstance(data, dict):
+            return None
+        result = data.get("result")
+        if not isinstance(result, list) or not result:
+            return None
+        records: list = []
+        for entry in result:
+            if not isinstance(entry, dict):
+                return None
+            values = entry.get("values")
+            if not isinstance(values, list):
+                return None
+            labels = entry.get("stream") or entry.get("metric")
+            for pair in values:
+                if not (isinstance(pair, list) and len(pair) == 2):
+                    return None
+                ts_raw, line = pair
+                rec = self._parse_envelope_line(line)
+                iso = _iso_from_epoch(ts_raw)
+                if iso:
+                    rec.setdefault("timestamp", iso)
+                if isinstance(labels, dict):
+                    for k, v in labels.items():
+                        rec.setdefault(k, v)
+                records.append(rec)
+        return records or None
+
+    def _explode_es_hits(self, obj: dict) -> Optional[list]:
+        hits = obj.get("hits")
+        if not isinstance(hits, dict):
+            return None
+        inner = hits.get("hits")
+        if not isinstance(inner, list) or not inner:
+            return None
+        records: list = []
+        for hit in inner:
+            if not isinstance(hit, dict):
+                return None
+            source = hit.get("source") if isinstance(hit.get("source"), dict) \
+                else hit.get("_source")
+            if not isinstance(source, dict):
+                return None
+            rec = dict(source)
+            for meta_key in ("id", "index"):
+                if meta_key in hit:
+                    rec.setdefault(meta_key, hit[meta_key])
+            records.append(rec)
+        return records
+
+    def _parse_envelope_line(self, line: Any) -> dict:
+        """Строка записи из конверта: JSON-payload → поля, текст → голова."""
+        if not isinstance(line, str):
+            return {"message": line}
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                payload = _loads_finite(s)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                payload = None
+            if (
+                isinstance(payload, dict)
+                and not (source_may_exceed_depth(s) and object_depth_exceeds(payload))
+            ):
+                if self.normalize_keys:
+                    payload = self._normalize_dict_keys(payload)
+                return payload
+        from .text_parser import parse_generic_line
+        return parse_generic_line(s) or {"message": s}
 
     def convert_text_to_json(
         self,
