@@ -364,9 +364,15 @@ class JSONConverter:
         """
         try:
             obj = _loads_finite(data)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             # Если не удалось распарсить как единый JSON,
             # пробуем как JSONL (по строкам)
+            return self.convert_jsonl_to_json(data)
+
+        if source_may_exceed_depth(data) and object_depth_exceeds(obj):
+            # Бомба вложенности уронит рекурсивную нормализацию/раскрытие —
+            # уводим в JSONL-путь: его пер-строчный guard сохранит строки
+            # как {"message": ...} вместо падения всего парса.
             return self.convert_jsonl_to_json(data)
 
         if self.normalize_keys and isinstance(obj, dict):

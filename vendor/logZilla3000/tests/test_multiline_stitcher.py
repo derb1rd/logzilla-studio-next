@@ -142,6 +142,13 @@ class TestJsonlNoSilentDrop(unittest.TestCase):
         self.assertEqual(len(result), 3)
         self.assertIn("boom", str(result[1].get("message", "")))
 
+    def test_pathologically_deep_whole_doc_does_not_crash(self):
+        """Бомба вложенности как ЦЕЛЫЙ документ (не строка JSONL) — тоже не падает."""
+        deep = '{"a":' * 1000 + "1" + "}" * 1000
+        result = UniversalLogParser().parse(deep)
+        recs = result if isinstance(result, list) else [result]
+        self.assertEqual(len(recs), 1)  # строка сохранена, парс не упал
+
     def test_pathologically_deep_json_line_does_not_crash(self):
         deep = '{"a":' * 1000 + "1" + "}" * 1000
         text = (
