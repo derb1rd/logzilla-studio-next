@@ -85,6 +85,51 @@ def repair_virtualized_list_duplication(text: str) -> str:
     return _GROWING_DUP_RUN.sub("", text)
 
 
+# Колонка номеров строк из копипаста веб-вьюеров/IDE: "1  payload" / "12) payload".
+# ':' сознательно НЕ в классе разделителей — иначе голова "10:30:00" времени
+# рисковала бы быть принятой за номер (гейт монотонности прикрывает, но ':'
+# в реальных вьюерах и не встречается).
+_LINE_NO_RE = re.compile(r"^(\d{1,7})[\s.)\]|]\s*")
+
+
+def strip_line_number_column(text: str) -> str:
+    """Снимает колонку номеров строк, добавленную копипастом из веб-вьюера/IDE.
+
+    Гейт документ-уровня (иначе числа в начале строк — данные, а не номера):
+    ≥90% непустых строк начинаются с числа ≤7 цифр, и номера идут монотонно
+    с шагом 1 в ≥80% переходов. Случайные числовые головы так себя не ведут:
+    epoch-таймстампы 10-значные (не матчатся), день в европейской дате и час
+    времени между строками не растут на 1. No-op, если гейт не прошёл.
+    """
+    lines = text.split("\n")
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    if len(non_empty) < 3:
+        return text
+
+    numbers = []
+    matched = 0
+    for ln in non_empty:
+        m = _LINE_NO_RE.match(ln)
+        if m:
+            matched += 1
+            numbers.append(int(m.group(1)))
+    if matched < len(non_empty) * 0.9 or len(numbers) < 3:
+        return text
+
+    diffs = [b - a for a, b in zip(numbers, numbers[1:])]
+    if any(d < 0 for d in diffs):
+        return text
+    if sum(1 for d in diffs if d == 1) < len(diffs) * 0.8:
+        return text
+
+    out = []
+    for ln in lines:
+        stripped = ln.strip()
+        m = _LINE_NO_RE.match(stripped) if stripped else None
+        out.append(stripped[m.end():] if m else ln)
+    return "\n".join(out)
+
+
 def reframe_tabular(text: str) -> str:
     """Толерантное обрамление таблицы перед детекцией/конвертацией CSV.
 

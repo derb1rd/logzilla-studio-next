@@ -10,7 +10,11 @@ import logging
 import os
 from typing import Any, Optional, Union
 
-from .cleaners import LogCleaner, repair_virtualized_list_duplication
+from .cleaners import (
+    LogCleaner,
+    repair_virtualized_list_duplication,
+    strip_line_number_column,
+)
 from .detectors import FormatDetector, LogFormat
 from .converters import JSONConverter
 from .sql_formatter import format_sql_fields, unescape_sql_in_json
@@ -193,6 +197,10 @@ class UniversalLogParser:
         #    До детекции формата: иначе тысячи фейковых повторов уровня/времени
         #    искажают эвристики (logfmt-покрытие, доля LEVEL в сэмпле и т.п.).
         data = repair_virtualized_list_duplication(data)
+
+        # 0b. Колонка номеров строк из копипаста веб-вьюера/IDE — снимаем ДО
+        #     детекции: номера ломают распознавание головы каждой строки.
+        data = strip_line_number_column(data)
 
         # 1. Определение формата по щадяще-очищенным данным (BOM/нули/control).
         #    Детектим ДО полной очистки: она схлопывает пробелы/делает unescape и
