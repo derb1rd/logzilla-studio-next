@@ -113,7 +113,8 @@ class UniversalLogParser:
             encoding: Кодировка входных файлов
             remove_ansi: Удалять ANSI escape-последовательности
             remove_html: Удалять HTML-теги
-            remove_duplicates: Удалять дублирующиеся строки
+            remove_duplicates: Схлопывать подряд идущие одинаковые записи
+                в одну с repeat_count (не применяется к CSV/TSV/JSON/JSONL)
             strip_lines: Удалять пробелы в начале/конце строк
             normalize_whitespace: Нормализовать пробелы
             remove_empty_lines: Удалять пустые строки
@@ -141,11 +142,18 @@ class UniversalLogParser:
         self.header = header
         self.has_header = has_header
 
+        # Дедупликация выполняется парсером на уровне ЗАПИСЕЙ (см.
+        # _collapse_repeated_records): подряд идущие одинаковые записи
+        # схлопываются в одну с repeat_count. Построчный дедуп чистильщика
+        # здесь выключен: он молча выбрасывал повторы (глобально, не только
+        # соседние) — терялся и факт спама, и его объём.
+        self.remove_duplicates = remove_duplicates
+
         # Инициализация компонентов
         self.cleaner = LogCleaner(
             remove_ansi=remove_ansi,
             remove_html=remove_html,
-            remove_duplicates=remove_duplicates,
+            remove_duplicates=False,
             strip_lines=strip_lines,
             normalize_whitespace=normalize_whitespace,
             remove_empty_lines=remove_empty_lines,
@@ -231,6 +239,9 @@ class UniversalLogParser:
         # 4. Конвертация в JSON
         result = self._convert(cleaned, fmt)
 
+        # 4b. Схлопывание подряд идущих одинаковых записей → repeat_count
+        result = self._collapse_repeated_records(result, fmt)
+
         # 5. Распаковка JSON-колонок (CSV/TSV) + раскрытие вложенных JSON в message
         result = self._expand_json_columns(result, fmt)
         result = expand_message_fields(result, enabled=self.expand_message)
@@ -310,6 +321,7 @@ class UniversalLogParser:
         cleaned = self._apply_filters(cleaned, fmt)
 
         result = self._convert(cleaned, fmt)
+        result = self._collapse_repeated_records(result, fmt)
         result = self._expand_json_columns(result, fmt)
         result = expand_message_fields(result, enabled=self.expand_message)
         result = deep_expand(result, enabled=self.expand_message)
@@ -474,6 +486,40 @@ class UniversalLogParser:
         else:
             # UNKNOWN формат — возвращаем как есть
             return self._convert_text_auto(cleaned)
+
+    # Форматы, где одинаковые записи — легитимные ДАННЫЕ, а не спам логгера:
+    # табличные строки и JSON-документы не схлопываем.
+    _NO_COLLAPSE_FORMATS = frozenset({
+        LogFormat.CSV, LogFormat.TSV, LogFormat.JSON, LogFormat.JSONL,
+    })
+
+    def _collapse_repeated_records(self, result: Any, fmt: LogFormat) -> Any:
+        """Схлопывает ПОДРЯД идущие полностью одинаковые записи в одну с
+        repeat_count (syslog-семантика «last message repeated N times»).
+
+        Раньше дедупликация работала на уровне строк и молча выбрасывала
+        повторы — причём глобально, а не только соседние: спам одной ошибки
+        50к раз превращался в одну запись без следа (терялись и факт спама,
+        и его объём), а перемежающиеся записи A-B-A теряли третью. Теперь
+        повтор виден и посчитан, перемежающиеся записи не трогаются.
+        """
+        if not self.remove_duplicates or fmt in self._NO_COLLAPSE_FORMATS:
+            return result
+        if not isinstance(result, list):
+            return result
+
+        collapsed: list[Any] = []
+        counts: list[int] = []
+        for rec in result:
+            if collapsed and isinstance(rec, dict) and rec == collapsed[-1]:
+                counts[-1] += 1
+            else:
+                collapsed.append(rec)
+                counts.append(1)
+        for rec, n in zip(collapsed, counts):
+            if n > 1:
+                rec["repeat_count"] = n
+        return collapsed
 
     def _convert_text_auto(self, cleaned: str) -> list[dict[str, Any]]:
         """Конвертация текста без паттерна — структурный разбор по «голове» строки
